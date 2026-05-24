@@ -56,10 +56,12 @@ public class LauncherController
             {
                 _view.SetStatus("Download complete! Restart to play.");
                 _view.Download.Visible = false;
+                _view.Branch.SetDisabled(false);
                 if (LauncherModel.GameFilesReady())
                 {
                     var text = _model.InGameMode ? "PLAY" : "RESTART APP";
                     _view.Actions.ShowLaunch(text, showCloudSync: false, showUpdate: false);
+                    _view.Branch.ShowIfPopulated();
                 }
                 else
                     _view.Actions.ShowRetry();
@@ -67,6 +69,7 @@ public class LauncherController
         _model.DownloadFailed += msg =>
             _runOnMainThread(() =>
             {
+                _view.Branch.SetDisabled(false);
                 if (msg == null)
                 {
                     _view.Download.Reset();
@@ -78,6 +81,7 @@ public class LauncherController
         _model.DownloadCancelled += () =>
             _runOnMainThread(() =>
             {
+                _view.Branch.SetDisabled(false);
                 _view.SetStatus("Download cancelled");
                 _view.Download.SetButtonDisabled(false);
             });
@@ -106,6 +110,7 @@ public class LauncherController
 
         _view.Login.LoginRequested += OnLoginPressed;
         _view.Code.CodeSubmitted += OnCodeSubmitPressed;
+        _view.Branch.BranchSelected += OnBranchSelected;
         _view.Download.DownloadRequested += OnDownloadPressed;
         _view.Actions.LaunchPressed += OnLaunchPressed;
         _view.Actions.RetryPressed += OnRetryPressed;
@@ -134,6 +139,7 @@ public class LauncherController
                 _view.SetStatus($"Welcome back, {_model.AccountName}");
                 var text = _model.InGameMode ? "PLAY" : "RESTART APP";
                 _view.Actions.ShowLaunch(text, showCloudSync: true, showUpdate: true);
+                _view.Branch.ShowIfPopulated();
                 break;
 
             case FastPathResult.AutoConnect:
@@ -240,6 +246,8 @@ public class LauncherController
                     _view.Download.Visible = true;
                     _view.Download.SetButtonDisabled(false);
                 }
+                _view.Branch.ShowIfPopulated();
+                RefreshBranchesAsync();
                 break;
 
             case SessionState.Failed:
@@ -272,8 +280,78 @@ public class LauncherController
 
     private async void OnDownloadPressed()
     {
+        _view.Branch.SetDisabled(true);
         _view.Download.ShowProgress("Connecting to Steam...");
         await _model.StartDownloadAsync();
+    }
+
+    private void OnBranchSelected(string branch)
+    {
+        var info = _view.Branch.GetBranch(branch);
+
+        if (info != null && info.PasswordRequired)
+        {
+            _view.ShowInputPrompt(
+                $"Enter the beta access code for '{branch}':",
+                "Access code",
+                pw => ValidateAndSetBranchAsync(branch, pw),
+                onCancel: () => _view.Branch.RevertSelection()
+            );
+            return;
+        }
+
+        _model.SetBranch(branch, null);
+        _view.Branch.CommitSelection(branch);
+        _view.SetStatus($"Branch set to '{branch}'. Use Check for Updates to download.");
+        _view.AppendLog($"Branch set to '{branch}'.");
+    }
+
+    private async void ValidateAndSetBranchAsync(string branch, string password)
+    {
+        _view.AppendLog($"Validating access code for '{branch}'...");
+        _view.Branch.SetDisabled(true);
+        try
+        {
+            bool ok = await _model.ValidateBetaPasswordAsync(branch, password);
+            _runOnMainThread(() =>
+            {
+                _view.Branch.SetDisabled(false);
+                if (ok)
+                {
+                    _model.SetBranch(branch, password);
+                    _view.Branch.CommitSelection(branch);
+                    _view.SetStatus($"Branch set to '{branch}'. Use Check for Updates to download.");
+                    _view.AppendLog($"Access code accepted. Branch set to '{branch}'.");
+                }
+                else
+                {
+                    _view.AppendLog($"Invalid access code for '{branch}'.");
+                    _view.Branch.RevertSelection();
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            _runOnMainThread(() =>
+            {
+                _view.Branch.SetDisabled(false);
+                _view.AppendLog($"Branch validation failed: {ex.Message}");
+                _view.Branch.RevertSelection();
+            });
+        }
+    }
+
+    private async void RefreshBranchesAsync()
+    {
+        try
+        {
+            var branches = await _model.GetBranchesAsync();
+            _runOnMainThread(() => _view.Branch.SetBranches(branches, _model.SelectedBranch));
+        }
+        catch (Exception ex)
+        {
+            PatchHelper.Log($"[Launcher] Branch list fetch failed: {ex.Message}");
+        }
     }
 
     private async void OnCheckForUpdatesPressed()
@@ -288,6 +366,9 @@ public class LauncherController
         await appUpdateTask;
 
         _checkingForUpdates = false;
+
+        // Now that we're online, (re)populate the branch dropdown.
+        RefreshBranchesAsync();
     }
 
     private static readonly Color YellowLog = new(1f, 0.85f, 0.2f);

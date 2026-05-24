@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -26,6 +27,9 @@ public class LauncherModel : IDisposable
     private SessionState _state = SessionState.Disconnected;
     private string _failReason;
 
+    private string _selectedBranch = "public";
+    private string _betaPassword;
+
     public volatile bool OfflineMode;
     public volatile bool ConnectionResolved;
     public volatile bool AwaitingCode;
@@ -50,6 +54,7 @@ public class LauncherModel : IDisposable
     public string SavedRefreshToken => _credentialStore.RefreshToken;
     public string FailReason => _failReason;
     public SessionState SessionState => _state;
+    public string SelectedBranch => _selectedBranch;
 
     public event Action<SessionState> SessionStateChanged;
     public event Action<string> LogReceived;
@@ -66,6 +71,8 @@ public class LauncherModel : IDisposable
     {
         _dataDir = dataDir;
         _credentialStore = new SteamCredentialStore(dataDir);
+        _selectedBranch = LoadBranchPref();
+        _betaPassword = LoadBranchPasswordPref();
     }
 
     public Task WaitForLaunch()
@@ -220,7 +227,7 @@ public class LauncherModel : IDisposable
         }
 
         _downloader?.Dispose();
-        _downloader = new DepotDownloader(_connection, _dataDir);
+        _downloader = new DepotDownloader(_connection, _dataDir, _selectedBranch, _betaPassword);
         _downloader.LogMessage += msg => DownloadLogReceived?.Invoke(msg);
         _downloader.ProgressChanged += p => DownloadProgressChanged?.Invoke(p);
 
@@ -253,7 +260,7 @@ public class LauncherModel : IDisposable
                 return;
             }
 
-            var downloader = new DepotDownloader(_connection, _dataDir);
+            var downloader = new DepotDownloader(_connection, _dataDir, _selectedBranch, _betaPassword);
             downloader.LogMessage += msg => DownloadLogReceived?.Invoke(msg);
 
             bool hasUpdate = await Task.Run(() => downloader.CheckForUpdatesAsync());
@@ -265,6 +272,53 @@ public class LauncherModel : IDisposable
         {
             UpdateCheckFailed?.Invoke(ex.Message);
         }
+    }
+
+    // Fetches the list of available branches (betas) from Steam. Requires a
+    // live connection; throws if offline.
+    public async Task<List<BranchInfo>> GetBranchesAsync()
+    {
+        await EnsureConnectedAsync();
+        if (_state != SessionState.LoggedIn || _connection == null)
+            throw new InvalidOperationException("Not connected");
+
+        var downloader = new DepotDownloader(_connection, _dataDir, _selectedBranch, _betaPassword);
+        try
+        {
+            return await Task.Run(() => downloader.GetBranchesAsync());
+        }
+        finally
+        {
+            downloader.Dispose();
+        }
+    }
+
+    // Verifies a beta access code for a password-protected branch.
+    public async Task<bool> ValidateBetaPasswordAsync(string branch, string password)
+    {
+        await EnsureConnectedAsync();
+        if (_state != SessionState.LoggedIn || _connection == null)
+            return false;
+
+        var downloader = new DepotDownloader(_connection, _dataDir, branch, password);
+        try
+        {
+            return await Task.Run(() => downloader.ValidateBranchPasswordAsync(branch, password));
+        }
+        finally
+        {
+            downloader.Dispose();
+        }
+    }
+
+    // Persists the selected branch (and optional beta access code) for use by
+    // subsequent downloads and update checks.
+    public void SetBranch(string branch, string password)
+    {
+        _selectedBranch = string.IsNullOrWhiteSpace(branch) ? "public" : branch;
+        _betaPassword = password;
+        SaveBranchPref(_selectedBranch);
+        SaveBranchPasswordPref(password);
     }
 
     public FastPathResult Retry()
@@ -410,6 +464,68 @@ public class LauncherModel : IDisposable
         try
         {
             File.WriteAllText(CloudSyncPrefPath, enabled ? "true" : "false");
+        }
+        catch { }
+    }
+
+    private static string BranchPrefPath => Path.Combine(OS.GetDataDir(), "selected_branch");
+
+    // Beta access code, stored in app-private storage (low sensitivity vs. the
+    // Steam refresh token, which is hardware-encrypted separately).
+    private static string BranchPasswordPrefPath =>
+        Path.Combine(OS.GetDataDir(), "branch_password");
+
+    public static string LoadBranchPref()
+    {
+        try
+        {
+            if (File.Exists(BranchPrefPath))
+            {
+                var value = File.ReadAllText(BranchPrefPath).Trim();
+                if (!string.IsNullOrEmpty(value))
+                    return value;
+            }
+        }
+        catch { }
+        return "public";
+    }
+
+    public static void SaveBranchPref(string branch)
+    {
+        try
+        {
+            File.WriteAllText(BranchPrefPath, branch ?? "public");
+        }
+        catch { }
+    }
+
+    public static string LoadBranchPasswordPref()
+    {
+        try
+        {
+            if (File.Exists(BranchPasswordPrefPath))
+            {
+                var value = File.ReadAllText(BranchPasswordPrefPath);
+                return string.IsNullOrEmpty(value) ? null : value;
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    public static void SaveBranchPasswordPref(string password)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(password))
+            {
+                if (File.Exists(BranchPasswordPrefPath))
+                    File.Delete(BranchPasswordPrefPath);
+            }
+            else
+            {
+                File.WriteAllText(BranchPasswordPrefPath, password);
+            }
         }
         catch { }
     }

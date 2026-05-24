@@ -11,6 +11,7 @@ public class LauncherView
 {
     public LoginSection Login { get; }
     public CodeSection Code { get; }
+    public BranchSection Branch { get; }
     public DownloadSection Download { get; }
     public ActionSection Actions { get; }
     public LogView Log { get; }
@@ -69,6 +70,9 @@ public class LauncherView
         Code = new CodeSection(scale);
         left.AddChild(Code);
 
+        Branch = new BranchSection(scale);
+        left.AddChild(Branch);
+
         Download = new DownloadSection(scale);
         left.AddChild(Download);
 
@@ -120,6 +124,7 @@ public class LauncherView
     {
         Login.Visible = false;
         Code.Visible = false;
+        Branch.Visible = false;
         Download.Visible = false;
         Actions.HideAll();
     }
@@ -176,6 +181,20 @@ public class LauncherView
     {
         var dialog = new StyledDialog(message, _scale);
         dialog.Confirmed += onConfirmed;
+        _parent.AddChild(dialog);
+    }
+
+    public void ShowInputPrompt(
+        string message,
+        string placeholder,
+        Action<string> onSubmit,
+        Action onCancel = null
+    )
+    {
+        var dialog = new InputDialog(message, placeholder, _scale);
+        dialog.Submitted += onSubmit;
+        if (onCancel != null)
+            dialog.Cancelled += onCancel;
         _parent.AddChild(dialog);
     }
 

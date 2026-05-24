@@ -21,20 +21,40 @@ public class DownloadProgress
     public double Percentage => TotalBytes > 0 ? (double)DownloadedBytes / TotalBytes * 100.0 : 0;
 }
 
+// A Steam app branch (a.k.a. "beta channel"). Public branches expose plaintext
+// manifests; password-protected branches require a beta access code.
+public class BranchInfo
+{
+    public string Name;
+    public bool PasswordRequired;
+    public string Description;
+    public string BuildId;
+
+    public bool IsDefault =>
+        string.Equals(Name, "public", StringComparison.OrdinalIgnoreCase);
+}
+
 // Downloads game files from Steam CDN using SteamKit2. Supports delta updates
 // by comparing manifests, concurrent chunk downloads, and server rotation with
 // retry logic. Also patches the PCK to remove the Sentry plugin (no ARM64 build).
 public class DepotDownloader : IDisposable
 {
     private const uint AppId = 2868840;
+    private const string DefaultBranch = "public";
     private const int MaxRetries = 5;
     private const int MaxConcurrentDownloads = 8;
 
     private readonly SteamConnection _connection;
     private readonly string _gameDir;
     private readonly string _stateDir;
+    private readonly string _branch;
+    private readonly string _betaPassword;
     private readonly Client _cdnClient;
     private readonly DownloadProgress _progress = new();
+
+    // Per-branch AES keys returned by CheckAppBetaPassword, used to decrypt the
+    // manifest GIDs of password-protected branches. Fetched lazily on first use.
+    private IReadOnlyDictionary<string, byte[]> _betaKeys;
 
     private IReadOnlyList<Server> _servers;
     private int _serverIndex;
@@ -48,12 +68,101 @@ public class DepotDownloader : IDisposable
     public event Action<DownloadProgress> ProgressChanged;
     public event Action<string> LogMessage;
 
-    public DepotDownloader(SteamConnection connection, string dataDir)
+    public DepotDownloader(
+        SteamConnection connection,
+        string dataDir,
+        string branch = DefaultBranch,
+        string betaPassword = null
+    )
     {
         _connection = connection;
         _gameDir = Path.Combine(dataDir, "game");
         _stateDir = Path.Combine(dataDir, "download_state");
+        _branch = string.IsNullOrWhiteSpace(branch) ? DefaultBranch : branch;
+        _betaPassword = betaPassword;
         _cdnClient = new Client(connection.Client);
+    }
+
+    // Fetches the main app's product info, caching the result for the lifetime
+    // of this downloader. Shared by the download, update-check, and branch-list paths.
+    private async Task<SteamApps.PICSProductInfoCallback.PICSProductInfo> FetchMainAppInfoAsync()
+    {
+        if (_appInfoCache.TryGetValue(AppId, out var cached))
+            return cached;
+
+        ulong accessToken = _connection.AppAccessToken;
+        var infoResult = await _connection.Apps.PICSGetProductInfo(
+            new[] { new SteamApps.PICSRequest(AppId, accessToken) },
+            Enumerable.Empty<SteamApps.PICSRequest>()
+        );
+
+        foreach (var cb in infoResult.Results)
+        {
+            if (cb.Apps.TryGetValue(AppId, out var info))
+            {
+                _appInfoCache[AppId] = info;
+                return info;
+            }
+        }
+
+        throw new Exception("Failed to get app info from Steam");
+    }
+
+    // Enumerates the app's available branches (Steam "betas"), including which
+    // ones require a password. Used to populate the launcher's branch dropdown.
+    public async Task<List<BranchInfo>> GetBranchesAsync(CancellationToken ct = default)
+    {
+        _connection.SuspendIdleTimeout();
+        try
+        {
+            var appInfo = await FetchMainAppInfoAsync();
+            var branchesNode = appInfo.KeyValues["depots"]["branches"];
+            var result = new List<BranchInfo>();
+
+            if (branchesNode != KeyValue.Invalid)
+            {
+                foreach (var b in branchesNode.Children)
+                {
+                    if (string.IsNullOrEmpty(b.Name))
+                        continue;
+
+                    result.Add(
+                        new BranchInfo
+                        {
+                            Name = b.Name,
+                            PasswordRequired = b["pwdrequired"].AsBoolean(),
+                            Description = b["description"].Value,
+                            BuildId = b["buildid"].Value,
+                        }
+                    );
+                }
+            }
+
+            if (!result.Any(b => b.IsDefault))
+                result.Insert(0, new BranchInfo { Name = DefaultBranch });
+
+            // Default branch first, then the rest alphabetically.
+            return result
+                .OrderByDescending(b => b.IsDefault)
+                .ThenBy(b => b.Name, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+        finally
+        {
+            _connection.ResumeIdleTimeout();
+        }
+    }
+
+    // Verifies a beta access code for a branch without starting a download.
+    public async Task<bool> ValidateBranchPasswordAsync(string branch, string password)
+    {
+        if (string.IsNullOrEmpty(password))
+            return false;
+
+        var result = await _connection.Apps.CheckAppBetaPassword(AppId, password);
+        return result.Result == EResult.OK
+            && result.BetaPasswords != null
+            && result.BetaPasswords.ContainsKey(branch);
     }
 
     // Returns true if any depot has a newer manifest than what's cached locally.
@@ -64,26 +173,7 @@ public class DepotDownloader : IDisposable
         {
             Directory.CreateDirectory(_stateDir);
 
-            ulong accessToken = _connection.AppAccessToken;
-            var infoResult = await _connection.Apps.PICSGetProductInfo(
-                new[] { new SteamApps.PICSRequest(AppId, accessToken) },
-                Enumerable.Empty<SteamApps.PICSRequest>()
-            );
-
-            SteamApps.PICSProductInfoCallback.PICSProductInfo appInfo = null;
-            foreach (var cb in infoResult.Results)
-            {
-                if (cb.Apps.TryGetValue(AppId, out var info))
-                {
-                    appInfo = info;
-                    break;
-                }
-            }
-
-            if (appInfo == null)
-                throw new Exception("Failed to get app info from Steam");
-
-            _appInfoCache[AppId] = appInfo;
+            var appInfo = await FetchMainAppInfoAsync();
             var depots = await ParseDepotsAsync(appInfo.KeyValues["depots"]);
 
             foreach (var (depotId, manifestId) in depots)
@@ -113,28 +203,9 @@ public class DepotDownloader : IDisposable
             Directory.CreateDirectory(_gameDir);
             Directory.CreateDirectory(_stateDir);
 
-            Log("Fetching app info...");
+            Log($"Fetching app info (branch: {_branch})...");
 
-            ulong accessToken = _connection.AppAccessToken;
-            var infoResult = await _connection.Apps.PICSGetProductInfo(
-                new[] { new SteamApps.PICSRequest(AppId, accessToken) },
-                Enumerable.Empty<SteamApps.PICSRequest>()
-            );
-
-            SteamApps.PICSProductInfoCallback.PICSProductInfo appInfo = null;
-            foreach (var cb in infoResult.Results)
-            {
-                if (cb.Apps.TryGetValue(AppId, out var info))
-                {
-                    appInfo = info;
-                    break;
-                }
-            }
-
-            if (appInfo == null)
-                throw new Exception("Failed to get app info from Steam");
-
-            _appInfoCache[AppId] = appInfo;
+            var appInfo = await FetchMainAppInfoAsync();
             var depotSection = appInfo.KeyValues["depots"];
             var depots = await ParseDepotsAsync(depotSection);
             if (depots.Count == 0)
@@ -199,9 +270,10 @@ public class DepotDownloader : IDisposable
             }
 
             var manifests = depot["manifests"];
+            var encryptedManifests = depot["encryptedmanifests"];
 
-            // Manifest may be defined under a different app via depotfromapp.
-            if (manifests == KeyValue.Invalid)
+            // Manifests may be defined under a different app via depotfromapp.
+            if (manifests == KeyValue.Invalid && encryptedManifests == KeyValue.Invalid)
             {
                 var depotFromApp = depot["depotfromapp"];
                 if (
@@ -217,26 +289,115 @@ public class DepotDownloader : IDisposable
                         var otherDepots = otherAppInfo.KeyValues["depots"];
                         var otherDepot = otherDepots[depotId.ToString()];
                         if (otherDepot != KeyValue.Invalid)
+                        {
                             manifests = otherDepot["manifests"];
+                            encryptedManifests = otherDepot["encryptedmanifests"];
+                        }
                     }
                 }
 
-                if (manifests == KeyValue.Invalid)
+                if (manifests == KeyValue.Invalid && encryptedManifests == KeyValue.Invalid)
                     continue;
             }
 
-            var gidNode = manifests["public"]["gid"];
-            if (gidNode == KeyValue.Invalid || gidNode.Value == null)
-                continue;
+            var manifestId = await ResolveManifestIdAsync(depotId, manifests, encryptedManifests);
 
-            if (!ulong.TryParse(gidNode.Value, out var manifestId))
+            // The selected branch may not include this depot — skip it.
+            if (manifestId == 0)
+            {
+                Log($"Depot {depotId} has no manifest for branch '{_branch}', skipping");
                 continue;
+            }
 
-            Log($"Found depot {depotId} manifest {manifestId}");
+            Log($"Found depot {depotId} manifest {manifestId} (branch {_branch})");
             result.Add((depotId, manifestId));
         }
 
         return result;
+    }
+
+    // Resolves the manifest GID for the selected branch. Plaintext branches expose
+    // it directly under "manifests/<branch>/gid"; password-protected branches store
+    // it encrypted under "encryptedmanifests/<branch>/gid", decrypted with the
+    // per-branch key from CheckAppBetaPassword. Returns 0 if the branch has no
+    // manifest for this depot.
+    private async Task<ulong> ResolveManifestIdAsync(
+        uint depotId,
+        KeyValue manifests,
+        KeyValue encryptedManifests
+    )
+    {
+        if (manifests != KeyValue.Invalid)
+        {
+            var gidNode = manifests[_branch]["gid"];
+            if (
+                gidNode != KeyValue.Invalid
+                && gidNode.Value != null
+                && ulong.TryParse(gidNode.Value, out var manifestId)
+            )
+            {
+                return manifestId;
+            }
+        }
+
+        // Password-protected betas: the GID is AES-encrypted with a key derived
+        // from the beta access code. Never applies to the default public branch.
+        if (
+            encryptedManifests != KeyValue.Invalid
+            && !string.Equals(_branch, DefaultBranch, StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            var encNode = encryptedManifests[_branch]["gid"];
+            if (encNode != KeyValue.Invalid && encNode.Value != null)
+                return await DecryptManifestGidAsync(depotId, encNode.Value);
+        }
+
+        return 0;
+    }
+
+    private async Task<ulong> DecryptManifestGidAsync(uint depotId, string encryptedHexGid)
+    {
+        if (string.IsNullOrEmpty(_betaPassword))
+            throw new Exception(
+                $"Branch '{_branch}' is password-protected. Enter the beta access code to continue."
+            );
+
+        if (_betaKeys == null)
+        {
+            var result = await _connection.Apps.CheckAppBetaPassword(AppId, _betaPassword);
+            if (result.Result != EResult.OK || result.BetaPasswords == null)
+                throw new Exception($"Beta access code check failed: {result.Result}");
+            _betaKeys = result.BetaPasswords;
+        }
+
+        if (!_betaKeys.TryGetValue(_branch, out var key))
+            throw new Exception($"Beta access code was invalid for branch '{_branch}'.");
+
+        try
+        {
+            var encrypted = Convert.FromHexString(encryptedHexGid);
+            var decrypted = AesDecryptEcb(encrypted, key);
+            return BitConverter.ToUInt64(decrypted, 0);
+        }
+        catch (Exception ex)
+        {
+            throw new Exception(
+                $"Failed to decrypt manifest for depot {depotId} on branch '{_branch}': {ex.Message}"
+            );
+        }
+    }
+
+    // AES-256-ECB with PKCS7 padding — the scheme Steam uses for encrypted
+    // beta manifest GIDs (no IV; the beta key is the 32-byte AES key).
+    private static byte[] AesDecryptEcb(byte[] input, byte[] key)
+    {
+        using var aes = System.Security.Cryptography.Aes.Create();
+        aes.BlockSize = 128;
+        aes.KeySize = 256;
+        aes.Mode = System.Security.Cryptography.CipherMode.ECB;
+        aes.Padding = System.Security.Cryptography.PaddingMode.PKCS7;
+        using var transform = aes.CreateDecryptor(key, null);
+        return transform.TransformFinalBlock(input, 0, input.Length);
     }
 
     private async Task<SteamApps.PICSProductInfoCallback.PICSProductInfo> GetAppInfoAsync(
@@ -306,7 +467,7 @@ public class DepotDownloader : IDisposable
             depotId,
             AppId,
             manifestId,
-            "public"
+            _branch
         );
         if (code == 0)
             throw new Exception(
