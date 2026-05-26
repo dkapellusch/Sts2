@@ -12,6 +12,7 @@ public class LauncherView
     public LoginSection Login { get; }
     public CodeSection Code { get; }
     public BranchSection Branch { get; }
+    public OfflineSection Offline { get; }
     public DownloadSection Download { get; }
     public ActionSection Actions { get; }
     public LogView Log { get; }
@@ -73,6 +74,9 @@ public class LauncherView
         Branch = new BranchSection(scale);
         left.AddChild(Branch);
 
+        Offline = new OfflineSection(scale);
+        left.AddChild(Offline);
+
         Download = new DownloadSection(scale);
         left.AddChild(Download);
 
@@ -125,6 +129,7 @@ public class LauncherView
         Login.Visible = false;
         Code.Visible = false;
         Branch.Visible = false;
+        Offline.Visible = false;
         Download.Visible = false;
         Actions.HideAll();
     }

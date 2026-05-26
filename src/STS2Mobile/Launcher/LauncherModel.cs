@@ -66,6 +66,9 @@ public class LauncherModel : IDisposable
     public event Action DownloadCancelled;
     public event Action<bool> UpdateCheckCompleted;
     public event Action<string> UpdateCheckFailed;
+    public event Action<OfflineFiles.CopyProgress> OfflineCopyProgressChanged;
+    public event Action OfflineCopyCompleted;
+    public event Action<string> OfflineCopyFailed;
 
     public LauncherModel(string dataDir)
     {
@@ -350,6 +353,26 @@ public class LauncherModel : IDisposable
     }
 
     public bool HasOwnershipMarker() => CreateOwnershipVerifier()?.HasMarker() ?? false;
+
+    // Copies game files from /storage/emulated/0/StS2LauncherMM/ into the app's
+    // game data directory. After completion the launcher's normal "files ready"
+    // path takes over (PLAY button + restart).
+    public async Task CopyOfflineFilesAsync()
+    {
+        try
+        {
+            var progress = new Progress<OfflineFiles.CopyProgress>(p =>
+                OfflineCopyProgressChanged?.Invoke(p)
+            );
+            await Task.Run(() => OfflineFiles.CopyToGameDirAsync(_dataDir, progress));
+            OfflineCopyCompleted?.Invoke();
+        }
+        catch (Exception ex)
+        {
+            PatchHelper.Log($"[Launcher] Offline copy failed: {ex}");
+            OfflineCopyFailed?.Invoke(ex.Message);
+        }
+    }
 
     public void Dispose()
     {

@@ -7,9 +7,16 @@ namespace STS2Mobile;
 // Shared path constants for external storage directories and permission helpers.
 public static class AppPaths
 {
-    private const string ExternalRoot = "/storage/emulated/0/StS2Launcher";
+    // Shared external root. Named StS2LauncherMM to match the community
+    // convention (WyccStreams / darthalex offline launcher) so users can copy
+    // game files in once and use them across launchers.
+    public const string ExternalRoot = "/storage/emulated/0/StS2LauncherMM";
     public const string ExternalModsDir = ExternalRoot + "/Mods";
     public const string ExternalSaveBackupsDir = ExternalRoot + "/Saves";
+
+    // Offline-mode source files (copied from a PC install of Slay the Spire 2).
+    public const string ExternalPckPath = ExternalRoot + "/SlayTheSpire2.pck";
+    public const string ExternalGameDataDir = ExternalRoot + "/data_sts2_windows_x86_64";
 
     // Returns true if the app has permission to write to shared external storage.
     public static bool HasStoragePermission()

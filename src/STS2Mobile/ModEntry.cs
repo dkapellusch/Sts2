@@ -61,6 +61,7 @@ public static class ModEntry
         // Game patches require sts2.dll; if missing, fall through to standalone launcher.
         try
         {
+            BaseLibCompatPatches.Apply(_harmony);
             ModelDbInitPatch.Apply(_harmony);
             PlatformPatches.Apply(_harmony);
             SettingsPatches.Apply(_harmony);
@@ -73,6 +74,7 @@ public static class ModEntry
             TouchInputPatches.Apply(_harmony);
             CardRewardPatches.Apply(_harmony);
             EarlyAccessDisclaimerPatches.Apply(_harmony);
+            FeedbackScreenPatches.Apply(_harmony);
             CombatBackgroundPatches.Apply(_harmony);
             LanMultiplayerPatcher.Apply(_harmony);
             ModLoaderPatches.Apply(_harmony);

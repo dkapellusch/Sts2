@@ -111,6 +111,30 @@ public class LauncherController
         _view.Login.LoginRequested += OnLoginPressed;
         _view.Code.CodeSubmitted += OnCodeSubmitPressed;
         _view.Branch.BranchSelected += OnBranchSelected;
+        _view.Offline.UseOfflineRequested += OnUseOfflinePressed;
+        _model.OfflineCopyProgressChanged += p =>
+            _runOnMainThread(() =>
+                _view.Offline.SetProgress(
+                    p.Percentage,
+                    $"{LauncherModel.FormatSize(p.CopiedBytes)} / {LauncherModel.FormatSize(p.TotalBytes)} — {p.CurrentFile}"
+                )
+            );
+        _model.OfflineCopyCompleted += () =>
+            _runOnMainThread(() =>
+            {
+                _view.SetStatus("Offline copy complete! Restart to play.");
+                _view.AppendLog("Offline files copied. Tap PLAY to restart and launch the game.");
+                _view.Offline.Visible = false;
+                var text = _model.InGameMode ? "PLAY" : "RESTART APP";
+                _view.Actions.ShowLaunch(text, showCloudSync: false, showUpdate: false);
+            });
+        _model.OfflineCopyFailed += msg =>
+            _runOnMainThread(() =>
+            {
+                _view.SetStatus($"Offline copy failed: {msg}");
+                _view.AppendLog($"Offline copy failed: {msg}");
+                _view.Offline.SetButtonDisabled(false);
+            });
         _view.Download.DownloadRequested += OnDownloadPressed;
         _view.Actions.LaunchPressed += OnLaunchPressed;
         _view.Actions.RetryPressed += OnRetryPressed;
@@ -129,6 +153,7 @@ public class LauncherController
 
         var result = _model.StartSession();
         HandleFastPath(result);
+        RefreshOfflineVisibility();
     }
 
     private void HandleFastPath(FastPathResult result)
@@ -263,6 +288,8 @@ public class LauncherController
                 _view.Login.SetDisabled(false);
                 break;
         }
+
+        RefreshOfflineVisibility();
     }
 
     private async void OnLoginPressed(string username, string password)
@@ -481,4 +508,38 @@ public class LauncherController
     }
 
     private void OnLaunchPressed() => _model.Launch();
+
+    private async void OnUseOfflinePressed()
+    {
+        if (!OfflineFiles.IsSourceAvailable())
+        {
+            _view.AppendLog(
+                $"Offline files not found at {AppPaths.ExternalRoot}. "
+                    + "Copy SlayTheSpire2.pck and data_sts2_windows_x86_64/ there first."
+            );
+            return;
+        }
+
+        if (!AppPaths.HasStoragePermission())
+        {
+            AppPaths.RequestStoragePermission();
+            _view.AppendLog("Granted storage permission? Tap USE OFFLINE FILES again.");
+            return;
+        }
+
+        _view.HideAllSections();
+        _view.Offline.Visible = true;
+        _view.Offline.ShowProgress("Copying offline files...");
+        _view.SetStatus("Copying offline files into app data...");
+        await _model.CopyOfflineFilesAsync();
+    }
+
+    // Surfaces the offline section whenever (a) game files aren't installed yet
+    // and (b) the user has copied source files to AppPaths.ExternalRoot. Called
+    // after every state transition so the option is offered consistently.
+    private void RefreshOfflineVisibility()
+    {
+        _view.Offline.Visible =
+            !LauncherModel.GameFilesReady() && OfflineFiles.IsSourceAvailable();
+    }
 }
