@@ -235,6 +235,11 @@ public class SteamKit2CloudSaveStore : ICloudSaveStore, ISaveStore, IDisposable
 
     public bool HasCloudFiles() => _cache.HasCloudFiles();
 
+    // This store only exists after a successful Steam login, so cloud sync is
+    // always on. Returning false makes SaveManager.ShouldOverwriteCloudWithLocal
+    // clobber cloud saves with local state.
+    public bool HasUserEnabledCloudSync() => true;
+
     public void ForgetFile(string path) => _cache.ForgetFile(path);
 
     public bool IsFilePersisted(string path) => _cache.IsFilePersisted(path);

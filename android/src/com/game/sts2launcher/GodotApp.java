@@ -101,82 +101,96 @@ public class GodotApp extends GodotActivity {
 	}
 
 	// Copies .NET BCL from APK assets and game assemblies from the download
-	// directory
-	// into the location Godot expects. Skips if already done unless the APK version
-	// changed.
+	// directory into the location Godot expects. BCL assemblies are re-extracted
+	// only when the APK version changes; game assemblies are freshness-checked on
+	// EVERY launch, because the in-app depot downloader can update them at any
+	// time without an APK change. A skip-if-exists policy here once froze a stale
+	// sts2.dll across game updates: new game data (pck) + old game code made card
+	// and relic atlas art resolve to wrong regions (scrambled images, correct
+	// text) after a game patch that repacked the atlases.
 	private void setupAssemblies() {
 		File srcDir = findAssembliesDir();
 		File destDir = new File(getFilesDir(), ".godot/mono/publish/arm64");
 
 		boolean versionChanged = isNewVersion();
 
-		File patcherMarker = new File(destDir, "STS2Mobile.dll");
-		File sts2Marker = new File(destDir, "sts2.dll");
-		if (sts2Marker.exists() && patcherMarker.exists() && !versionChanged) {
-			Log.i(TAG, "Assemblies already set up at: " + destDir.getAbsolutePath());
-			return;
-		}
-
-		if (versionChanged) {
-			Log.i(TAG, "New version detected, re-copying all assemblies");
-		}
-
 		destDir.mkdirs();
 
+		// Names shipped in the APK's dotnet_bcl assets. These are Android/Mono
+		// builds (including our patcher and its dependencies) and must never be
+		// overwritten by the depot's desktop CoreCLR variants of the same names.
+		java.util.Set<String> bclNames = new java.util.HashSet<>();
 		try {
 			String[] bclFiles = getAssets().list("dotnet_bcl");
 			if (bclFiles != null) {
-				int count = 0;
 				for (String name : bclFiles) {
-					try (InputStream in = getAssets().open("dotnet_bcl/" + name);
-							OutputStream out = new FileOutputStream(new File(destDir, name))) {
-						byte[] buf = new byte[8192];
-						int len;
-						while ((len = in.read(buf)) > 0) {
-							out.write(buf, 0, len);
-						}
-						count++;
-					}
+					bclNames.add(name);
 				}
-				Log.i(TAG, "Copied " + count + " BCL assemblies from assets");
+
+				File patcherMarker = new File(destDir, "STS2Mobile.dll");
+				if (versionChanged || !patcherMarker.exists()) {
+					int count = 0;
+					for (String name : bclFiles) {
+						try (InputStream in = getAssets().open("dotnet_bcl/" + name);
+								OutputStream out = new FileOutputStream(new File(destDir, name))) {
+							byte[] buf = new byte[8192];
+							int len;
+							while ((len = in.read(buf)) > 0) {
+								out.write(buf, 0, len);
+							}
+							count++;
+						}
+					}
+					Log.i(TAG, "Copied " + count + " BCL assemblies from assets"
+							+ (versionChanged ? " (version change)" : ""));
+				}
 			}
 		} catch (IOException e) {
 			Log.e(TAG, "Failed to copy BCL assemblies", e);
 		}
 
-		// Only copy game assemblies that don't already exist in BCL. The depot has
-		// desktop
-		// CoreCLR versions that are incompatible with Android's Mono runtime.
 		if (!srcDir.exists() || !srcDir.isDirectory()) {
 			Log.w(TAG, "Game assemblies source dir not found: " + srcDir.getAbsolutePath());
 			return;
 		}
 
-		Log.i(TAG, "Copying game assemblies from " + srcDir + " to " + destDir);
 		File[] files = srcDir.listFiles();
 		if (files == null)
 			return;
 
-		int count = 0;
+		int copied = 0;
+		int refreshed = 0;
 		for (File src : files) {
-			if (src.isFile()) {
-				String name = src.getName();
-				if (name.endsWith(".so")) {
-					continue;
+			if (!src.isFile()) {
+				continue;
+			}
+			String name = src.getName();
+			if (name.endsWith(".so")) {
+				continue;
+			}
+			// Protected: the Android build of this assembly comes from the APK.
+			if (bclNames.contains(name)) {
+				continue;
+			}
+			File dest = new File(destDir, name);
+			boolean stale = dest.exists()
+					&& (dest.length() != src.length() || dest.lastModified() < src.lastModified());
+			if (dest.exists() && !stale) {
+				continue;
+			}
+			try {
+				copyFile(src, dest);
+				if (stale) {
+					refreshed++;
+					Log.i(TAG, "Refreshed updated game assembly: " + name);
+				} else {
+					copied++;
 				}
-				File dest = new File(destDir, name);
-				if (dest.exists()) {
-					continue;
-				}
-				try {
-					copyFile(src, dest);
-					count++;
-				} catch (IOException e) {
-					Log.e(TAG, "Failed to copy: " + name, e);
-				}
+			} catch (IOException e) {
+				Log.e(TAG, "Failed to copy: " + name, e);
 			}
 		}
-		Log.i(TAG, "Copied " + count + " game assembly files");
+		Log.i(TAG, "Game assemblies synced from " + srcDir + " (new=" + copied + ", refreshed=" + refreshed + ")");
 	}
 
 	private File findAssembliesDir() {
