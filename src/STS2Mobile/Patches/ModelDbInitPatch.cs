@@ -699,41 +699,117 @@ public static class ModelDbInitPatch
         }
     }
 
+    // Known cache field names as of the last game version we had reference source
+    // for (v0.107.1). Kept as a first pass so the common/expected fields are always
+    // hit even if the reflective sweep below's heuristic misses one due to a rename.
+    private static readonly string[] KnownDerivedCacheFieldNames =
+    {
+        "_allCards",
+        "_allCardPools",
+        "_allCharacterCardPools",
+        "_allSharedEvents",
+        "_allEvents",
+        "_allEncounters",
+        "_allPotions",
+        "_allPotionPools",
+        "_allCharacterPotionPools",
+        "_allSharedPotionPools",
+        "_allPowers",
+        "_allRelics",
+        "_allCharacterRelicPools",
+        "_badges",
+        "_achievements"
+    };
+
+    // Static fields that hold the actual model registry (not a derived cache) and
+    // must never be cleared, or every pre-registered placeholder/model is lost.
+    private static readonly string[] ProtectedModelDbFieldNames =
+    {
+        "_contentById"
+    };
+
+    // Field name substrings that identify a memoized "list of everything of type X"
+    // cache ModelDb builds lazily by scanning _contentById. New game patches add
+    // new pools/collections under new field names; a hardcoded list goes stale the
+    // moment a field is renamed or a new category is introduced (this is what broke
+    // on the beta branch — a game update added/renamed a derived cache field that
+    // KnownDerivedCacheFieldNames didn't know about, so it never got invalidated
+    // and card/relic art kept resolving against incomplete placeholder data).
+    // Sweep every static field on ModelDb whose runtime value is a collection type
+    // and whose name isn't in the protected list, and null it out unconditionally.
+    // Worst case this clears a field that wasn't actually stale; ModelDb recomputes
+    // any of these lazily on next access, so that's harmless.
     private static void ClearModelDbDerivedCaches(string reason)
     {
+        var modelDbType = typeof(ModelDb);
+        var clearedNames = new List<string>();
+
         try
         {
-            string[] cacheFields =
-            {
-                "_allCards",
-                "_allCardPools",
-                "_allCharacterCardPools",
-                "_allSharedEvents",
-                "_allEvents",
-                "_allEncounters",
-                "_allPotions",
-                "_allPotionPools",
-                "_allCharacterPotionPools",
-                "_allSharedPotionPools",
-                "_allPowers",
-                "_allRelics",
-                "_allCharacterRelicPools",
-                "_badges",
-                "_achievements"
-            };
-
-            var modelDbType = typeof(ModelDb);
-            foreach (var fieldName in cacheFields)
+            foreach (var fieldName in KnownDerivedCacheFieldNames)
             {
                 var field = modelDbType.GetField(fieldName, BindingFlags.NonPublic | BindingFlags.Static);
-                field?.SetValue(null, null);
+                if (field == null)
+                    continue;
+                field.SetValue(null, null);
+                clearedNames.Add(fieldName);
             }
-            PatchHelper.Log($"ModelDbInitPatch: cleared ModelDb derived caches {reason}.");
+
+            foreach (var field in modelDbType.GetFields(BindingFlags.NonPublic | BindingFlags.Static))
+            {
+                if (clearedNames.Contains(field.Name))
+                    continue;
+                if (Array.IndexOf(ProtectedModelDbFieldNames, field.Name) >= 0)
+                    continue;
+                if (!IsClearableCacheFieldType(field.FieldType))
+                    continue;
+
+                object currentValue;
+                try
+                {
+                    currentValue = field.GetValue(null);
+                }
+                catch
+                {
+                    continue;
+                }
+
+                if (currentValue == null)
+                    continue;
+
+                try
+                {
+                    field.SetValue(null, null);
+                    clearedNames.Add(field.Name);
+                }
+                catch (Exception exception)
+                {
+                    PatchHelper.Log($"ModelDbInitPatch: failed to clear derived cache field {field.Name} {reason}: {exception.Message}");
+                }
+            }
+
+            PatchHelper.Log($"ModelDbInitPatch: cleared {clearedNames.Count} ModelDb derived cache field(s) {reason}: {string.Join(", ", clearedNames)}.");
         }
         catch (Exception exception)
         {
             PatchHelper.Log($"ModelDbInitPatch: failed to clear derived caches {reason}: {exception.Message}");
         }
+    }
+
+    private static bool IsClearableCacheFieldType(Type fieldType)
+    {
+        if (fieldType.IsArray)
+            return true;
+        if (!fieldType.IsGenericType)
+            return false;
+
+        var definition = fieldType.GetGenericTypeDefinition();
+        return definition == typeof(List<>)
+            || definition == typeof(Dictionary<,>)
+            || definition == typeof(HashSet<>)
+            || definition == typeof(IReadOnlyList<>)
+            || definition == typeof(IReadOnlyDictionary<,>)
+            || definition == typeof(IReadOnlyCollection<>);
     }
 
     private static void RefreshModTypeCache(string reason)
