@@ -62,6 +62,7 @@ public static class ModEntry
         try
         {
             BaseLibCompatPatches.Apply(_harmony);
+            DeferredModPatchQueue.Apply(_harmony);
             ModelDbInitPatch.Apply(_harmony);
             PlatformPatches.Apply(_harmony);
             SettingsPatches.Apply(_harmony);
