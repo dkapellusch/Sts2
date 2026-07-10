@@ -54,6 +54,7 @@ public static class ModelDbInitPatch
     private static bool _containsPatched;
     private static int _modInitializationContainsShieldDepth;
     private static readonly Dictionary<ModelId, Type> _preRegisteredPlaceholderOwnersById = new();
+    private static readonly Dictionary<Type, ModelId> _preRegisteredIdsByType = new();
     private static readonly HashSet<Type> _loggedModInitializationContainsShieldTypes = new();
     private static bool _modelIdSerializationCacheReady;
     private static int _earlyInitIdSkipCount;
@@ -561,7 +562,10 @@ public static class ModelDbInitPatch
                     _preRegisteredTypeObjects[type] = model;
                     _preRegisteredTypeOrder.Add(type);
                     if (id is ModelId modelId)
+                    {
                         _preRegisteredPlaceholderOwnersById[modelId] = type;
+                        _preRegisteredIdsByType[type] = modelId;
+                    }
                     preRegistered++;
                 }
                 catch (Exception exception)
@@ -606,6 +610,18 @@ public static class ModelDbInitPatch
         ClearPreRegisteredModelInstanceCaches("before constructor phase");
         ClearModelDbDerivedCaches("before constructor phase");
 
+        // The duplicate-registration guard inside AbstractModel's constructor has
+        // changed across game versions: older builds call ModelDb.Contains(Type)
+        // (which _suppressContains handles), but the 2026-07 public-beta calls
+        // ModelDb.GetByIdOrNull(id) and throws if ANY entry exists under the id —
+        // which our pre-registered placeholder always is. Suppression can't help
+        // there, so each type's placeholder is removed from _contentById for the
+        // duration of its own constructor and re-registered afterwards. Other
+        // types' placeholders stay visible throughout, so cross-model references
+        // from static initializers keep resolving.
+        var contentByIdField = typeof(ModelDb).GetField("_contentById", BindingFlags.NonPublic | BindingFlags.Static);
+        var contentById = contentByIdField?.GetValue(null) as IDictionary;
+
         try
         {
             PatchHelper.Log($"ModelDbInitPatch phase 2: running static and instance constructors for {types.Count} pre-registered model types.");
@@ -616,14 +632,24 @@ public static class ModelDbInitPatch
             foreach (var type in types)
             {
                 object model;
+                ModelId id;
+                bool hasId;
                 lock (_phaseLock)
                 {
                     if (!_preRegisteredTypeObjects.TryGetValue(type, out model))
                         continue;
+                    hasId = _preRegisteredIdsByType.TryGetValue(type, out id);
                 }
 
+                var removedForConstruction = false;
                 try
                 {
+                    if (hasId && contentById != null)
+                    {
+                        contentById.Remove(id);
+                        removedForConstruction = true;
+                    }
+
                     RuntimeHelpers.RunClassConstructor(type.TypeHandle);
                     var constructor = type.GetConstructor(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
                     constructor?.Invoke(model, null);
@@ -634,6 +660,14 @@ public static class ModelDbInitPatch
                     var root = GetRootException(exception);
                     failed.Add(type);
                     PatchHelper.Log($"ModelDbInitPatch phase 2 failed for {type.FullName}: {root.GetType().Name}: {root.Message}");
+                }
+                finally
+                {
+                    // Re-register whether or not the constructor succeeded: a
+                    // failed model resolving as an uninitialized placeholder is
+                    // still better than KeyNotFound crashes in later lookups.
+                    if (removedForConstruction)
+                        contentById[id] = model;
                 }
             }
 
