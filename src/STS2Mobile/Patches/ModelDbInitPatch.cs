@@ -375,6 +375,13 @@ public static class ModelDbInitPatch
         ModelDb.InitIds();
         InitializeNetworkTypeCaches();
         DeferredModPatchQueue.FlushDeferredPatches("after ModelDb.InitIds");
+
+        // Final sweep: any memoized cross-model lookup (notably CardModel._pool)
+        // primed by the init steps above was computed against a not-yet-complete
+        // registry; clear once more now that everything is built so first real
+        // reads recompute from final state.
+        ClearPreRegisteredModelInstanceCaches("after full ExecuteEssential replacement");
+        ClearModelDbDerivedCaches("after full ExecuteEssential replacement");
         return false;
     }
 
@@ -753,7 +760,15 @@ public static class ModelDbInitPatch
                 {
                     foreach (var field in type.GetFields(BindingFlags.Instance | BindingFlags.NonPublic))
                     {
-                        if (!field.Name.StartsWith("_all", StringComparison.Ordinal))
+                        // "_all*" catches list-of-things memos (pool.AllCards etc.).
+                        // "_pool" is CardModel's memoized reverse pool lookup: art
+                        // paths derive from Pool.Title, so a value cached while pool
+                        // membership sets were still half-built permanently maps the
+                        // card to another pool's identically-named sprite (e.g.
+                        // necrobinder/strike instead of ironclad/strike) — wrong art
+                        // with correct text, no missing-sprite warnings.
+                        if (!field.Name.StartsWith("_all", StringComparison.Ordinal)
+                            && field.Name != "_pool")
                             continue;
                         if (field.FieldType.IsValueType)
                             continue;

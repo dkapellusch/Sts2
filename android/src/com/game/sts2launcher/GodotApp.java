@@ -72,6 +72,7 @@ public class GodotApp extends GodotActivity {
 		FMOD.init(this);
 
 		setupAssemblies();
+		invalidateTranscodedTextureCache();
 		extractAssetFile("FMOD_LOGOS/FMOD Logo White - Transparent Background.png", "fmod_logo.png");
 
 		super.onCreate(savedInstanceState);
@@ -191,6 +192,62 @@ public class GodotApp extends GodotActivity {
 			}
 		}
 		Log.i(TAG, "Game assemblies synced from " + srcDir + " (new=" + copied + ", refreshed=" + refreshed + ")");
+	}
+
+	// The custom Godot engine transcodes desktop-only VRAM textures (BPTC/S3TC)
+	// to ETC2 on first load and caches them in user://etc2_cache/, keyed by the
+	// imported .ctex filename. That filename embeds an md5 of the SOURCE PATH,
+	// not the content, so a game update that changes texture content (e.g. the
+	// July 2026 atlas repack) silently keeps serving stale transcoded pages —
+	// card/relic art then renders from an outdated atlas layout (scrambled
+	// images with correct text). Wipe the cache whenever the game pck changes,
+	// tracked via a size+mtime stamp file inside the cache dir.
+	private void invalidateTranscodedTextureCache() {
+		try {
+			File pck = new File(gameDir, PCK_FILE);
+			if (!pck.exists()) {
+				return;
+			}
+			String stampValue = pck.length() + ":" + pck.lastModified();
+			File cacheDir = new File(getFilesDir(), "etc2_cache");
+			File stampFile = new File(cacheDir, ".pck_stamp");
+
+			String existing = null;
+			if (stampFile.exists()) {
+				try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(stampFile))) {
+					existing = r.readLine();
+				} catch (IOException ignored) {
+				}
+			}
+			if (stampValue.equals(existing)) {
+				return;
+			}
+
+			if (cacheDir.exists()) {
+				int deleted = deleteRecursively(cacheDir);
+				Log.i(TAG, "Game pck changed; cleared " + deleted + " stale transcoded texture cache entries");
+			}
+			cacheDir.mkdirs();
+			try (OutputStream out = new FileOutputStream(stampFile)) {
+				out.write(stampValue.getBytes());
+			}
+		} catch (Exception e) {
+			Log.w(TAG, "Failed to invalidate transcoded texture cache", e);
+		}
+	}
+
+	private int deleteRecursively(File f) {
+		int count = 0;
+		File[] children = f.listFiles();
+		if (children != null) {
+			for (File c : children) {
+				count += deleteRecursively(c);
+			}
+		}
+		if (f.delete()) {
+			count++;
+		}
+		return count;
 	}
 
 	private File findAssembliesDir() {
