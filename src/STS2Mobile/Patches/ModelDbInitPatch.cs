@@ -334,6 +334,13 @@ public static class ModelDbInitPatch
         // Mod.assembly, so refresh it right before each lifecycle point.
         RefreshModTypeCache("before LocManager.Initialize mod hooks");
         LocManager.Initialize();
+
+        // The 2026-07 public-beta inserted AssemblyInfo.Init() between LocManager
+        // and ModelDb.Init; ModelIdSerializationCache's ContentSorter throws if
+        // AssemblyInfo.ModMap is still null. Called reflectively so older game
+        // builds without the type keep working.
+        InvokeOptionalStaticInit("MegaCrit.Sts2.Core.Modding.AssemblyInfo", "Init");
+
         RefreshModTypeCache("before ModelDb.Init mod hooks");
 
         // Register the FULL placeholder set (vanilla + mod types) BEFORE calling
@@ -362,10 +369,44 @@ public static class ModelDbInitPatch
         }
 
         ModelIdSerializationCache.Init();
+        // Public-beta addition between ModelIdSerializationCache.Init and
+        // ModelDb.InitIds; optional on older builds.
+        InvokeOptionalStaticInit("MegaCrit.Sts2.Core.Saves.Runs.SavedPropertiesTypeCache", "Init");
         ModelDb.InitIds();
         InitializeNetworkTypeCaches();
         DeferredModPatchQueue.FlushDeferredPatches("after ModelDb.InitIds");
         return false;
+    }
+
+    // Calls a parameterless static Init-style method on a game type if it exists
+    // in the loaded game build; logs and continues when the type/method is absent
+    // (older builds) or the call fails.
+    private static void InvokeOptionalStaticInit(string typeFullName, string methodName)
+    {
+        try
+        {
+            var type = typeof(ModelDb).Assembly.GetType(typeFullName);
+            if (type == null)
+            {
+                PatchHelper.Log($"ModelDbInitPatch: {typeFullName} not present in this game build; skipping {methodName}().");
+                return;
+            }
+
+            var method = type.GetMethod(methodName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, Type.EmptyTypes, null);
+            if (method == null)
+            {
+                PatchHelper.Log($"ModelDbInitPatch: {typeFullName}.{methodName}() not found; skipping.");
+                return;
+            }
+
+            method.Invoke(null, null);
+            PatchHelper.Log($"ModelDbInitPatch: invoked {typeFullName}.{methodName}().");
+        }
+        catch (Exception exception)
+        {
+            var root = GetRootException(exception);
+            PatchHelper.Log($"ModelDbInitPatch: {typeFullName}.{methodName}() failed: {root.GetType().Name}: {root.Message}");
+        }
     }
 
     private static void InitializeNetworkTypeCaches()
