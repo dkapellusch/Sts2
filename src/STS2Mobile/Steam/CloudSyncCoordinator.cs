@@ -62,10 +62,42 @@ public static class CloudSyncCoordinator
         PatchHelper.Log($"[Cloud] Pull: downloaded {path}");
     }
 
+    // Default fingerprint cache, created lazily under the app's private files
+    // dir (a filename the push/pull save enumeration never matches, so it is
+    // never itself synced to the cloud). Tests inject their own instance.
+    private static SyncFingerprintCache _defaultFingerprints;
+
+    private static SyncFingerprintCache GetDefaultFingerprints()
+    {
+        if (_defaultFingerprints == null)
+        {
+            var baseDir = Environment.GetEnvironmentVariable("HOME");
+            if (string.IsNullOrEmpty(baseDir))
+                baseDir = Path.GetTempPath();
+            _defaultFingerprints = SyncFingerprintCache.Load(
+                Path.Combine(baseDir, "cloud_sync_fingerprints.json")
+            );
+        }
+        return _defaultFingerprints;
+    }
+
+    public static Task AutoSyncFileAsync(ISaveStore local, ICloudSaveStore cloud, string path) =>
+        AutoSyncFileAsync(local, cloud, path, GetDefaultFingerprints());
+
     // Uses content comparison only — timestamps are unreliable on mobile (game init
     // rewrites files, OS touches metadata). Progress/run files use SaveProgressComparer;
     // non-progress files default to cloud wins; history files sync bidirectionally.
-    public static async Task AutoSyncFileAsync(ISaveStore local, ICloudSaveStore cloud, string path)
+    //
+    // The fingerprint cache short-circuits the download-and-compare: if the cloud
+    // metadata (size + server timestamp, already in memory from the one-shot
+    // enumeration) and the local content hash all match the last successful
+    // comparison, the pair is known identical and nothing is downloaded.
+    public static async Task AutoSyncFileAsync(
+        ISaveStore local,
+        ICloudSaveStore cloud,
+        string path,
+        SyncFingerprintCache fingerprints
+    )
     {
         try
         {
@@ -75,21 +107,35 @@ public static class CloudSyncCoordinator
             if (cloudExists && localExists)
             {
                 string localContent = local.ReadFile(path);
+                int cloudSize = cloud.GetFileSize(path);
+                var cloudTime = cloud.GetLastModifiedTime(path);
+
+                if (
+                    !IsCorrupt(localContent)
+                    && fingerprints != null
+                    && fingerprints.CanSkip(path, cloudSize, cloudTime, localContent)
+                )
+                {
+                    PatchHelper.Log($"[Cloud] Sync: {path} unchanged since last sync, skipping (no download)");
+                    return;
+                }
+
                 string cloudContent = await cloud.ReadFileAsync(path);
 
                 if (IsCorrupt(localContent))
                 {
                     PatchHelper.Log($"[Cloud] Sync: local {path} is corrupt, pulling from cloud");
                     BackupProgressFile(local, path);
-                    var cloudTime = cloud.GetLastModifiedTime(path);
                     await local.WriteFileAsync(path, cloudContent);
                     local.SetLastModifiedTime(path, cloudTime);
+                    fingerprints?.Record(path, cloudSize, cloudTime, cloudContent);
                     return;
                 }
 
                 if (localContent == cloudContent)
                 {
                     PatchHelper.Log($"[Cloud] Sync: {path} identical, skipping");
+                    fingerprints?.Record(path, cloudSize, cloudTime, localContent);
                     return;
                 }
 
@@ -99,24 +145,27 @@ public static class CloudSyncCoordinator
                 {
                     PatchHelper.Log($"[Cloud] Sync: cloud wins for {path}");
                     BackupProgressFile(local, path);
-                    var cloudTime = cloud.GetLastModifiedTime(path);
                     await local.WriteFileAsync(path, cloudContent);
                     local.SetLastModifiedTime(path, cloudTime);
+                    fingerprints?.Record(path, cloudSize, cloudTime, cloudContent);
                 }
                 else if (result == CompareResult.LocalWins)
                 {
                     PatchHelper.Log($"[Cloud] Sync: local wins for {path}, uploading");
                     BackupProgressContent(path, cloudContent, "cloud");
                     cloud.WriteFile(path, localContent);
+                    // The upload changes the cloud's size/timestamp server-side;
+                    // we don't know the new values, so re-verify next sync.
+                    fingerprints?.Forget(path);
                 }
                 else
                 {
                     // Cloud wins on equal progress or non-progress files to preserve PC as primary.
                     PatchHelper.Log($"[Cloud] Sync: contents differ for {path}, cloud wins");
                     BackupProgressFile(local, path);
-                    var cloudTime = cloud.GetLastModifiedTime(path);
                     await local.WriteFileAsync(path, cloudContent);
                     local.SetLastModifiedTime(path, cloudTime);
+                    fingerprints?.Record(path, cloudSize, cloudTime, cloudContent);
                 }
             }
             else if (cloudExists)

@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../STS2Mobile/STS2Mobile.csproj" />
+  </ItemGroup>
+
+  <!-- The game/engine assemblies referenced by STS2Mobile use Private=false, so
+       they don't flow transitively; reference them directly (Private=true here
+       copies them next to the test binaries so the runner can load them). -->
+  <ItemGroup>
+    <Reference Include="sts2">
+      <HintPath>../../upstream/godot-export/.godot/mono/publish/arm64/sts2.dll</HintPath>
+    </Reference>
+    <Reference Include="GodotSharp">
+      <HintPath>../../upstream/godot-export/.godot/mono/publish/arm64/GodotSharp.dll</HintPath>
+    </Reference>
+    <Reference Include="0Harmony">
+      <HintPath>../../upstream/godot-export/.godot/mono/publish/arm64/0Harmony.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+
+</Project>

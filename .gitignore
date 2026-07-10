@@ -13,6 +13,8 @@ src/patcher/bin/
 src/patcher/obj/
 src/STS2Mobile/bin/
 src/STS2Mobile/obj/
+src/STS2Mobile.Tests/bin/
+src/STS2Mobile.Tests/obj/
 
 # Large binary files
 *.tar.gz
