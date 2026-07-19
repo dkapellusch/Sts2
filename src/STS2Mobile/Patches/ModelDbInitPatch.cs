@@ -64,7 +64,24 @@ public static class ModelDbInitPatch
     {
         try
         {
-            var initTarget = typeof(ModelDb).GetMethod(nameof(ModelDb.Init), BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            // Resolved without a parameter list so signature changes across game
+            // builds (v0.109.0 added an optional Type[] parameter) keep matching;
+            // if a future build adds true overloads, prefer the one with the
+            // fewest parameters instead of dying on AmbiguousMatchException.
+            MethodInfo initTarget;
+            try
+            {
+                initTarget = typeof(ModelDb).GetMethod(nameof(ModelDb.Init), BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            }
+            catch (AmbiguousMatchException)
+            {
+                initTarget = typeof(ModelDb)
+                    .GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
+                    .Where(m => m.Name == nameof(ModelDb.Init))
+                    .OrderBy(m => m.GetParameters().Length)
+                    .FirstOrDefault();
+                PatchHelper.Log($"ModelDbInitPatch: ModelDb.Init is overloaded in this build; patching {initTarget}.");
+            }
             var initPrefix = typeof(ModelDbInitPatch).GetMethod(nameof(InitPrefix), BindingFlags.Public | BindingFlags.Static);
             var initPostfix = typeof(ModelDbInitPatch).GetMethod(nameof(InitPostfix), BindingFlags.Public | BindingFlags.Static);
             if (initTarget == null || initPrefix == null || initPostfix == null)
@@ -357,7 +374,7 @@ public static class ModelDbInitPatch
         // not install, run the two-phase init directly as a fallback.
         if (_modelDbInitPatched)
         {
-            ModelDb.Init();
+            InvokeModelDbInit();
             // Fallback in case Harmony prefix/postfix ordering is changed by a MOD
             // in a way that skipped our hooks. Idempotent when the normal path ran.
             RunTwoPhaseModelDbInit();
@@ -383,6 +400,29 @@ public static class ModelDbInitPatch
         ClearPreRegisteredModelInstanceCaches("after full ExecuteEssential replacement");
         ClearModelDbDerivedCaches("after full ExecuteEssential replacement");
         return false;
+    }
+
+    // Invokes ModelDb.Init through reflection so this assembly runs on every game
+    // build regardless of the Init signature: v0.109.0 added an optional
+    // Type[]? injectedModelTypes parameter, and a compiled-in call would bind to
+    // exactly one shape and throw MissingMethodException on the other (e.g. after
+    // the user switches the launcher to a branch with the older signature).
+    // Optional/default parameters are filled with null.
+    private static void InvokeModelDbInit()
+    {
+        var init = typeof(ModelDb)
+            .GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
+            .Where(m => m.Name == nameof(ModelDb.Init))
+            .OrderBy(m => m.GetParameters().Length)
+            .FirstOrDefault();
+        if (init == null)
+        {
+            PatchHelper.Log("ModelDbInitPatch: ModelDb.Init not found; running two-phase init directly.");
+            RunTwoPhaseModelDbInit();
+            return;
+        }
+
+        init.Invoke(null, new object[init.GetParameters().Length]);
     }
 
     // Calls a parameterless static Init-style method on a game type if it exists
@@ -444,15 +484,39 @@ public static class ModelDbInitPatch
         }
     }
 
-    public static bool InitPrefix()
+    public static bool InitPrefix(object[] __args)
     {
+        if (HasExplicitInjectedModelTypes(__args))
+            return true;
         RunTwoPhaseModelDbInit();
         return false;
     }
 
-    public static void InitPostfix()
+    public static void InitPostfix(object[] __args)
     {
+        if (HasExplicitInjectedModelTypes(__args))
+            return;
         RunTwoPhaseModelDbInit();
+    }
+
+    /// <summary>
+    /// v0.109.0 added an optional <c>Type[] injectedModelTypes</c> parameter to
+    /// ModelDb.Init. When the game passes an explicit set, it is registering a
+    /// narrow group of types on purpose — swallowing that call with our full
+    /// two-phase init breaks startup. Let the original run untouched. The
+    /// <c>object[] __args</c> Harmony injection is empty on older builds whose
+    /// Init is parameterless, so this stays a no-op there.
+    /// </summary>
+    private static bool HasExplicitInjectedModelTypes(object[] args)
+    {
+        // An empty array is indistinguishable from the parameter's default (the
+        // compiler fills defaults in at every call site), so only a non-empty set
+        // counts as an intentional injected registration.
+        if (args == null || args.Length == 0 || args[0] is not Type[] injectedModelTypes || injectedModelTypes.Length == 0)
+            return false;
+
+        PatchHelper.Log($"ModelDbInitPatch: preserving original ModelDb.Init for an explicit injected model set ({injectedModelTypes.Length} type(s)).");
+        return true;
     }
 
     public static void RunTwoPhaseModelDbInit()

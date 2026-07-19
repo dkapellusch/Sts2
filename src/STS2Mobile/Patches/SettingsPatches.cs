@@ -26,17 +26,31 @@ public static class SettingsPatches
         );
 
         // Fix swapped Off/On labels in the VSync settings UI (upstream bug).
+        // v0.109.0 fixed this in the game (and introduced GetVSyncLabelKey in the
+        // process); patching a fixed build would swap the labels right back, so
+        // only apply on builds that still lack the upstream fix.
         var vsyncPaginatorType = typeof(NGame).Assembly.GetType(
             "MegaCrit.Sts2.Core.Nodes.Screens.Settings.NVSyncPaginator"
         );
         if (vsyncPaginatorType != null)
         {
-            PatchHelper.Patch(
-                harmony,
-                vsyncPaginatorType,
-                "GetVSyncString",
-                prefix: PatchHelper.Method(typeof(SettingsPatches), nameof(GetVSyncStringPrefix))
-            );
+            var upstreamFixed = vsyncPaginatorType.GetMethod(
+                "GetVSyncLabelKey",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static
+            ) != null;
+            if (upstreamFixed)
+            {
+                PatchHelper.Log("Skipping VSync label swap patch; this game build already has the upstream fix.");
+            }
+            else
+            {
+                PatchHelper.Patch(
+                    harmony,
+                    vsyncPaginatorType,
+                    "GetVSyncString",
+                    prefix: PatchHelper.Method(typeof(SettingsPatches), nameof(GetVSyncStringPrefix))
+                );
+            }
         }
     }
 
