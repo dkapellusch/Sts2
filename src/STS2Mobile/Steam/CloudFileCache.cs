@@ -29,6 +29,17 @@ public class CloudFileCache
         return path.Replace("user://", "").Replace("\\", "/");
     }
 
+    // False when the file list could not be fetched; every other answer from
+    // this cache is then meaningless.
+    public bool IsLoaded
+    {
+        get
+        {
+            EnsureLoaded();
+            return _loaded;
+        }
+    }
+
     public bool FileExists(string path)
     {
         EnsureLoaded();

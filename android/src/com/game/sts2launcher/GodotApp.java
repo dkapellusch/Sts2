@@ -3,7 +3,10 @@ package com.game.sts2launcher;
 import org.godotengine.godot.Godot;
 import org.godotengine.godot.GodotActivity;
 
+import android.app.ActivityManager;
+import android.app.ApplicationExitInfo;
 import android.content.Intent;
+import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
 
@@ -47,6 +50,8 @@ public class GodotApp extends GodotActivity {
 	private static GodotApp instance;
 	private WifiManager.MulticastLock multicastLock;
 	private String gameDir;
+	private Process logcat;
+	private static final int MAX_OLD_LOGS = 4;
 	private static final String TAG = "STS2Mobile";
 	private static final String KEYSTORE_ALIAS = "sts2mobile_credentials";
 	private static final String PCK_FILE = "SlayTheSpire2.pck";
@@ -63,6 +68,8 @@ public class GodotApp extends GodotActivity {
 	@Override
 	public void onCreate(Bundle savedInstanceState) {
 		instance = this;
+		startCrashLog();
+		setTempDir();
 		gameDir = new File(getFilesDir(), "game").getAbsolutePath();
 
 		SplashScreen.installSplashScreen(this);
@@ -89,6 +96,52 @@ public class GodotApp extends GodotActivity {
 		}
 	}
 
+	// Harmony writes temporary assemblies to $TMPDIR. Android only sets that for
+	// apps on newer versions; without it every game patch fails.
+	private void setTempDir() {
+		try {
+			File tmp = new File(getCacheDir(), "tmp");
+			tmp.mkdirs();
+			android.system.Os.setenv("TMPDIR", tmp.getAbsolutePath(), true);
+		} catch (Exception e) {
+			Log.w(TAG, "Failed to set TMPDIR", e);
+		}
+	}
+
+	// Keeps the last few session logs, plus Android's reason for each recent exit,
+	// in Android/data/<package>/files/logs, readable over USB without adb.
+	private void startCrashLog() {
+		try {
+			File dir = getExternalFilesDir("logs");
+			if (dir == null) {
+				return;
+			}
+			for (int i = MAX_OLD_LOGS - 1; i >= 0; i--) {
+				File from = new File(dir, "session-" + i + ".txt");
+				if (from.exists()) {
+					from.renameTo(new File(dir, "session-" + (i + 1) + ".txt"));
+				}
+			}
+			logcat = new ProcessBuilder("logcat", "-v", "threadtime", "-b", "main,system,crash",
+					"-T", "1", "-f", new File(dir, "session-0.txt").getAbsolutePath(), "-r", "8192", "-n", "1").start();
+			ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+			ActivityManager.MemoryInfo mem = new ActivityManager.MemoryInfo();
+			am.getMemoryInfo(mem);
+			Log.i(TAG, "Launcher " + BuildConfig.VERSION_NAME + " on " + Build.MANUFACTURER + " " + Build.MODEL
+					+ ", Android " + Build.VERSION.RELEASE + ", RAM " + (mem.availMem >> 20) + "/"
+					+ (mem.totalMem >> 20) + " MB free, storage " + (getFilesDir().getUsableSpace() >> 20) + " MB free");
+			if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+				for (ApplicationExitInfo e : am.getHistoricalProcessExitReasons(null, 0, 5)) {
+					// 1 self, 2 signal, 3 low memory, 4 Java crash, 5 native crash, 6 not responding, 10 user
+					Log.i(TAG, "Previous exit: " + new java.util.Date(e.getTimestamp()) + " reason=" + e.getReason()
+							+ " status=" + e.getStatus() + " rss=" + (e.getRss() >> 10) + "MB " + e.getDescription());
+				}
+			}
+		} catch (Exception e) {
+			Log.w(TAG, "Failed to start session log", e);
+		}
+	}
+
 	private boolean isNewVersion() {
 		SharedPreferences prefs = getSharedPreferences("sts2mobile", MODE_PRIVATE);
 		int lastVersion = prefs.getInt("installed_version_code", -1);
@@ -97,7 +150,6 @@ public class GodotApp extends GodotActivity {
 			return false;
 		}
 		Log.i(TAG, "Version changed: " + lastVersion + " -> " + currentVersion);
-		prefs.edit().putInt("installed_version_code", currentVersion).apply();
 		return true;
 	}
 
@@ -132,16 +184,12 @@ public class GodotApp extends GodotActivity {
 				if (versionChanged || !patcherMarker.exists()) {
 					int count = 0;
 					for (String name : bclFiles) {
-						try (InputStream in = getAssets().open("dotnet_bcl/" + name);
-								OutputStream out = new FileOutputStream(new File(destDir, name))) {
-							byte[] buf = new byte[8192];
-							int len;
-							while ((len = in.read(buf)) > 0) {
-								out.write(buf, 0, len);
-							}
-							count++;
-						}
+						copyAsset("dotnet_bcl/" + name, new File(destDir, name));
+						count++;
 					}
+					// Only now: an interrupted copy must be redone on the next launch.
+					getSharedPreferences("sts2mobile", MODE_PRIVATE).edit()
+							.putInt("installed_version_code", BuildConfig.VERSION_CODE).commit();
 					Log.i(TAG, "Copied " + count + " BCL assemblies from assets"
 							+ (versionChanged ? " (version change)" : ""));
 				}
@@ -266,6 +314,22 @@ public class GodotApp extends GodotActivity {
 		return new File(gameDir, "data_sts2_windows_x86_64");
 	}
 
+	// Copies through a temp file so an interrupted copy never looks complete.
+	private void copyAsset(String assetPath, File dest) throws IOException {
+		File partial = new File(dest.getPath() + ".partial");
+		try (InputStream in = getAssets().open(assetPath);
+				OutputStream out = new FileOutputStream(partial)) {
+			byte[] buf = new byte[65536];
+			int len;
+			while ((len = in.read(buf)) > 0) {
+				out.write(buf, 0, len);
+			}
+		}
+		if (!partial.renameTo(dest)) {
+			throw new IOException("Could not move " + partial + " into place");
+		}
+	}
+
 	private void copyFile(File src, File dest) throws IOException {
 		try (InputStream in = new FileInputStream(src);
 				OutputStream out = new FileOutputStream(dest)) {
@@ -320,13 +384,8 @@ public class GodotApp extends GodotActivity {
 		if (dest.exists()) {
 			return dest.getAbsolutePath();
 		}
-		try (InputStream in = getAssets().open("bootstrap.pck");
-				OutputStream out = new FileOutputStream(dest)) {
-			byte[] buf = new byte[4096];
-			int len;
-			while ((len = in.read(buf)) > 0) {
-				out.write(buf, 0, len);
-			}
+		try {
+			copyAsset("bootstrap.pck", dest);
 			return dest.getAbsolutePath();
 		} catch (IOException e) {
 			Log.e(TAG, "Failed to extract bootstrap PCK", e);
@@ -370,6 +429,9 @@ public class GodotApp extends GodotActivity {
 
 	public void restartApp() {
 		Log.i(TAG, "Restarting app...");
+		if (logcat != null) {
+			logcat.destroy();
+		}
 		Intent intent = getPackageManager().getLaunchIntentForPackage(getPackageName());
 		if (intent != null) {
 			intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);

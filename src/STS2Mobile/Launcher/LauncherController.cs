@@ -59,7 +59,7 @@ public class LauncherController
                 _view.Branch.SetDisabled(false);
                 if (LauncherModel.GameFilesReady())
                 {
-                    var text = _model.InGameMode ? "PLAY" : "RESTART APP";
+                    var text = _model.LaunchText;
                     _view.Actions.ShowLaunch(text, showCloudSync: false, showUpdate: false);
                     _view.Branch.ShowIfPopulated();
                 }
@@ -125,7 +125,7 @@ public class LauncherController
                 _view.SetStatus("Offline copy complete! Restart to play.");
                 _view.AppendLog("Offline files copied. Tap PLAY to restart and launch the game.");
                 _view.Offline.Visible = false;
-                var text = _model.InGameMode ? "PLAY" : "RESTART APP";
+                var text = _model.LaunchText;
                 _view.Actions.ShowLaunch(text, showCloudSync: false, showUpdate: false);
             });
         _model.OfflineCopyFailed += msg =>
@@ -161,8 +161,18 @@ public class LauncherController
         switch (result)
         {
             case FastPathResult.ReadyToLaunch:
+                if (!LauncherModel.GameFilesReady())
+                {
+                    _view.SetStatus(
+                        $"Welcome back, {_model.AccountName}. Game files are missing or incomplete."
+                    );
+                    _view.Download.Visible = true;
+                    _view.Download.Reset("DOWNLOAD GAME FILES");
+                    _view.Branch.ShowIfPopulated();
+                    break;
+                }
                 _view.SetStatus($"Welcome back, {_model.AccountName}");
-                var text = _model.InGameMode ? "PLAY" : "RESTART APP";
+                var text = _model.LaunchText;
                 _view.Actions.ShowLaunch(text, showCloudSync: true, showUpdate: true);
                 _view.Branch.ShowIfPopulated();
                 break;
@@ -201,7 +211,7 @@ public class LauncherController
                 {
                     _view.SetStatus("No connection — saved credentials will be used");
                     _view.AppendLog("Connection timed out. Valid ownership marker found.");
-                    var text = _model.InGameMode ? "PLAY" : "RESTART APP";
+                    var text = _model.LaunchText;
                     _view.Actions.ShowLaunch(text, showCloudSync: true, showUpdate: false);
                 });
             }
@@ -263,7 +273,7 @@ public class LauncherController
                 _view.SetStatus($"Logged in as {_model.AccountName}");
                 if (LauncherModel.GameFilesReady())
                 {
-                    var text = _model.InGameMode ? "PLAY" : "RESTART APP";
+                    var text = _model.LaunchText;
                     _view.Actions.ShowLaunch(text, showCloudSync: true, showUpdate: true);
                 }
                 else

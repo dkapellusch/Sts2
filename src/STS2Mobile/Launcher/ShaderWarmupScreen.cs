@@ -15,6 +15,7 @@ public class ShaderWarmupScreen : Control
 {
     private const int WarmupVersion = 5;
     private const int BatchSize = 8;
+    private const int MaxAttempts = 2;
 
     private TaskCompletionSource<bool> _tcs;
     private float _scale;
@@ -46,12 +47,56 @@ public class ShaderWarmupScreen : Control
                 PatchHelper.Log("[ShaderWarmup] NeedsWarmup=true (no marker file)");
             }
 
+            var attempts = ReadAttempts();
+            if (attempts >= MaxAttempts)
+            {
+                PatchHelper.Log(
+                    $"[ShaderWarmup] Skipping: {attempts} earlier attempts never finished"
+                );
+                return false;
+            }
+
             return true;
         }
         catch (Exception ex)
         {
             PatchHelper.Log($"[ShaderWarmup] NeedsWarmup check failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static string AttemptsPath =>
+        Path.Combine(OS.GetUserDataDir(), "shader_warmup_attempts");
+
+    // Attempts are recorded per warmup version ("version:count").
+    private static int ReadAttempts()
+    {
+        if (!File.Exists(AttemptsPath))
+            return 0;
+        var parts = File.ReadAllText(AttemptsPath).Trim().Split(':');
+        return
+            parts.Length == 2
+            && parts[0] == WarmupVersion.ToString()
+            && int.TryParse(parts[1], out var count)
+            ? count
+            : 0;
+    }
+
+    // Counts this attempt before any heavy work. If Android kills the process
+    // mid-warmup the count survives, so warmup cannot repeat on every launch.
+    // Returns false when it can't be saved (storage full): warmup must then be
+    // skipped, because the restart afterwards would loop forever.
+    public static bool TryBeginAttempt()
+    {
+        try
+        {
+            File.WriteAllText(AttemptsPath, $"{WarmupVersion}:{ReadAttempts() + 1}");
             return true;
+        }
+        catch (Exception ex)
+        {
+            PatchHelper.Log($"[ShaderWarmup] Skipping, can't record attempt: {ex.Message}");
+            return false;
         }
     }
 
@@ -249,6 +294,7 @@ public class ShaderWarmupScreen : Control
                 );
                 if (packed != null)
                     ExtractMaterialsFromSceneState(packed, scenePaths[i], materials);
+                packed = null;
             }
             catch (Exception ex)
             {
@@ -257,8 +303,11 @@ public class ShaderWarmupScreen : Control
                 );
             }
 
-            if (i % 50 == 0)
+            if (i % 10 == 0)
             {
+                // Godot resources are only freed once their C# wrappers are finalized.
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
                 _detailLabel.Text = $"Scanning scenes... {i} / {scenePaths.Count}";
                 _progressBar.Value = (double)i / scenePaths.Count * 50;
                 await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
@@ -331,6 +380,9 @@ public class ShaderWarmupScreen : Control
                     if (!ResourceLoader.Exists(cleanPath))
                         continue;
 
+                    if (IsNonMaterialTextResource(fileName, cleanPath))
+                        continue;
+
                     // Load .tres with type hints to avoid errors from non-material resources.
                     if (cleanName.EndsWith(".tres"))
                     {
@@ -383,6 +435,20 @@ public class ShaderWarmupScreen : Control
         {
             PatchHelper.Log($"[ShaderWarmup] Failed to enumerate {dirPath}: {ex.Message}");
         }
+    }
+
+    // Text .tres files name their type on the first line. Most are atlas sprites
+    // and themes; loading those just to discard them pulls in hundreds of MB of
+    // textures, because the loader ignores the "Material" type hint.
+    private static bool IsNonMaterialTextResource(string fileName, string path)
+    {
+        if (!fileName.EndsWith(".tres"))
+            return false;
+        using var file = Godot.FileAccess.Open(path, Godot.FileAccess.ModeFlags.Read);
+        var header = file?.GetLine() ?? "";
+        return header.StartsWith("[gd_resource")
+            && !header.Contains("Material\"")
+            && !header.Contains("Shader\"");
     }
 
     private static void CollectScenePaths(string dirPath, List<string> paths)
@@ -480,6 +546,7 @@ public class ShaderWarmupScreen : Control
         {
             var markerPath = Path.Combine(OS.GetUserDataDir(), "shader_warmup_version");
             File.WriteAllText(markerPath, WarmupVersion.ToString());
+            File.Delete(AttemptsPath);
         }
         catch (Exception ex)
         {

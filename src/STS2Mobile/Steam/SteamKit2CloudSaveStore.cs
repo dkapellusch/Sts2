@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Net.Http;
@@ -35,6 +36,30 @@ public class SteamKit2CloudSaveStore : ICloudSaveStore, ISaveStore, IDisposable
 
         Instance = this;
     }
+
+    public bool IsCacheLoaded => _cache.IsLoaded;
+
+    // Paths whose cloud copy could not be read this session; see BlockUploads callers.
+    private readonly ConcurrentDictionary<string, bool> _uploadsBlocked = new();
+
+    public void BlockUploads(string path) =>
+        _uploadsBlocked[CloudFileCache.CanonicalizePath(path)] = true;
+
+    private volatile bool _allUploadsBlocked;
+
+    public void BlockAllUploads() => _allUploadsBlocked = true;
+
+    private bool IsUploadBlocked(string canonPath)
+    {
+        if (!_allUploadsBlocked && !_uploadsBlocked.ContainsKey(canonPath))
+            return false;
+        PatchHelper.Log($"[Cloud] Leaving cloud {canonPath} alone: it was not read this session");
+        return true;
+    }
+
+    // Environment.TickCount64 of the last completed download.
+    private long _lastDownload = System.Environment.TickCount64;
+    public long LastDownload => Interlocked.Read(ref _lastDownload);
 
     public void Flush(int timeoutMs = 5000)
     {
@@ -87,6 +112,7 @@ public class SteamKit2CloudSaveStore : ICloudSaveStore, ISaveStore, IDisposable
         var httpResponse = await _http.SendAsync(httpRequest, cts.Token).ConfigureAwait(false);
         httpResponse.EnsureSuccessStatusCode();
         var data = await httpResponse.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+        Interlocked.Exchange(ref _lastDownload, System.Environment.TickCount64);
         PatchHelper.Log(
             $"[Cloud] Downloaded {path} ({data.Length} bytes, encrypted={result.encrypted}, "
                 + $"file_size={result.file_size}, raw_file_size={result.raw_file_size})"
@@ -119,6 +145,8 @@ public class SteamKit2CloudSaveStore : ICloudSaveStore, ISaveStore, IDisposable
     public void WriteFile(string path, byte[] bytes)
     {
         var canonPath = CloudFileCache.CanonicalizePath(path);
+        if (IsUploadBlocked(canonPath))
+            return;
         var truncatedNow = DateTimeOffset.FromUnixTimeSeconds(
             DateTimeOffset.UtcNow.ToUnixTimeSeconds()
         );
@@ -156,6 +184,8 @@ public class SteamKit2CloudSaveStore : ICloudSaveStore, ISaveStore, IDisposable
     public void DeleteFile(string path)
     {
         var canonPath = CloudFileCache.CanonicalizePath(path);
+        if (IsUploadBlocked(canonPath))
+            return;
         _cache.Remove(canonPath);
 
         _writeQueue.Enqueue(() =>
@@ -197,6 +227,8 @@ public class SteamKit2CloudSaveStore : ICloudSaveStore, ISaveStore, IDisposable
 
     public void RenameFile(string sourcePath, string destinationPath)
     {
+        if (IsUploadBlocked(CloudFileCache.CanonicalizePath(destinationPath)))
+            return;
         var content = ReadFile(sourcePath);
         WriteFile(destinationPath, content);
         try

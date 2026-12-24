@@ -1,4 +1,6 @@
 using System;
+using System.Globalization;
+using System.Linq;
 using System.Reflection;
 using System.Threading.Tasks;
 using HarmonyLib;
@@ -127,7 +129,7 @@ public static class PlatformPatches
     public static void GetRawLanguagePostfix(ref string __result)
     {
         var raw = __result;
-        var sanitized = StripUnicodeExtensions(raw?.Replace('_', '-') ?? "");
+        var sanitized = SanitizeLocale(raw ?? "");
         if (string.IsNullOrWhiteSpace(sanitized))
         {
             PatchHelper.Log($"Locale fix: raw='{raw}' sanitized empty; using 'en-US'");
@@ -141,17 +143,31 @@ public static class PlatformPatches
         __result = sanitized;
     }
 
-    // Strips Unicode extension subtags while preserving the base locale.
-    // Examples: "de-DE-u-mu-celsius" -> "de-DE", "en-US-#u-ms-metric" -> "en-US".
-    private static string StripUnicodeExtensions(string locale)
+    // Reduces an Android/Java locale string to one CultureInfo accepts, keeping
+    // the script because the game uses it to pick Traditional vs Simplified.
+    // "de-DE-u-mu-celsius" -> "de-DE", "en_US_#u-ms-metric" -> "en-US",
+    // "zh_HK_#Hant" -> "zh-Hant-HK". Returns "" if nothing usable remains.
+    public static string SanitizeLocale(string raw)
     {
-        var unicodeIdx = locale.IndexOf("-u-", StringComparison.OrdinalIgnoreCase);
-        var legacyUnicodeIdx = locale.IndexOf("-#u-", StringComparison.OrdinalIgnoreCase);
+        var hash = raw.IndexOf('#');
+        var kept = (hash < 0 ? raw : raw.Substring(0, hash))
+            .Split(new[] { '-', '_' }, StringSplitOptions.RemoveEmptyEntries)
+            .TakeWhile(part => part.Length > 1)
+            .ToList();
+        var script = hash < 0 ? "" : raw.Substring(hash + 1).Split('-', '_')[0];
+        if (script.Length == 4 && kept.Count > 0)
+            kept.Insert(1, script);
 
-        var idx = unicodeIdx;
-        if (idx < 0 || (legacyUnicodeIdx >= 0 && legacyUnicodeIdx < idx))
-            idx = legacyUnicodeIdx;
-
-        return idx >= 0 ? locale.Substring(0, idx) : locale;
+        for (int count = kept.Count; count > 0; count--)
+        {
+            var candidate = string.Join("-", kept.Take(count));
+            try
+            {
+                _ = new CultureInfo(candidate);
+                return candidate;
+            }
+            catch (CultureNotFoundException) { }
+        }
+        return "";
     }
 }

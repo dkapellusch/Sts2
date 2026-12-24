@@ -44,6 +44,11 @@ public static class CloudSyncCoordinator
             return;
 
         string cloudContent = await cloud.ReadFileAsync(path);
+        if (!IsUsableCloudContent(cloudContent))
+        {
+            PatchHelper.Log($"[Cloud] Pull: cloud {path} is empty or corrupt, keeping local");
+            return;
+        }
 
         if (local.FileExists(path))
         {
@@ -101,6 +106,12 @@ public static class CloudSyncCoordinator
     {
         try
         {
+            if (cloud is SteamKit2CloudSaveStore { IsCacheLoaded: false })
+            {
+                PatchHelper.Log($"[Cloud] Sync: cloud list unavailable, leaving {path} alone");
+                return;
+            }
+
             bool cloudExists = cloud.FileExists(path);
             bool localExists = local.FileExists(path);
 
@@ -121,6 +132,12 @@ public static class CloudSyncCoordinator
                 }
 
                 string cloudContent = await cloud.ReadFileAsync(path);
+
+                if (!IsUsableCloudContent(cloudContent))
+                {
+                    PatchHelper.Log($"[Cloud] Sync: cloud {path} is empty or corrupt, keeping local");
+                    return;
+                }
 
                 if (IsCorrupt(localContent))
                 {
@@ -180,6 +197,9 @@ public static class CloudSyncCoordinator
         catch (Exception ex)
         {
             PatchHelper.Log($"[Cloud] Sync failed for {path}: {ex.Message}");
+            // We never saw the cloud copy, so don't let this session replace it.
+            // The next successful sync compares the two and keeps the further one.
+            (cloud as SteamKit2CloudSaveStore)?.BlockUploads(path);
         }
     }
 
@@ -281,6 +301,12 @@ public static class CloudSyncCoordinator
                 PatchHelper.Log($"[Cloud] Pull: downloading {path}");
                 var pullTime = cloudStore.GetLastModifiedTime(path);
                 string content = await cloudStore.ReadFileAsync(path);
+                if (!IsUsableCloudContent(content))
+                {
+                    PatchHelper.Log($"[Cloud] Pull: cloud {path} is empty or corrupt, keeping local");
+                    skipped++;
+                    continue;
+                }
                 await localStore.WriteFileAsync(path, content);
                 localStore.SetLastModifiedTime(path, pullTime);
                 PatchHelper.Log($"[Cloud] Pull: wrote {path} ({content.Length} bytes)");
@@ -365,6 +391,11 @@ public static class CloudSyncCoordinator
             return false;
         return content[0] != '{' && content[0] != '[';
     }
+
+    // Every synced file is JSON, so an empty or non-JSON cloud copy is damaged
+    // and must not replace a local save.
+    private static bool IsUsableCloudContent(string content) =>
+        !string.IsNullOrWhiteSpace(content) && !IsCorrupt(content);
 
     // History files are immutable past runs and don't need backup.
     private static bool IsImportantSave(string path)

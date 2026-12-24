@@ -49,13 +49,16 @@ public static class OfflineFiles
 
         long copied = 0;
 
-        copied = await CopyFileAsync(AppPaths.ExternalPckPath, destPck, copied, totalBytes, progress);
+        // Swap the pck in only once complete: a truncated one stops the app from starting.
+        var partialPck = destPck + ".partial";
+        copied = await CopyFileAsync(AppPaths.ExternalPckPath, partialPck, copied, totalBytes, progress);
 
         await CopyDirectoryAsync(AppPaths.ExternalGameDataDir, destDataDir, copied, totalBytes, progress);
 
         // Apply the same Sentry-removal patch DepotDownloader runs after Steam downloads
         // — without it the game can't autoload the missing Android-arm64 Sentry plugin.
-        DepotDownloader.PatchGamePck(destPck);
+        DepotDownloader.PatchGamePck(partialPck);
+        File.Move(partialPck, destPck, overwrite: true);
     }
 
     private static async Task<long> CopyFileAsync(

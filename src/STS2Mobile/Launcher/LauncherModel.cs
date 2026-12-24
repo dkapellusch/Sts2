@@ -49,6 +49,12 @@ public class LauncherModel : IDisposable
                 _launchTcs = new TaskCompletionSource<bool>();
         }
     }
+
+    // Set as soon as game files start changing on disk. This process still has
+    // the old sts2.dll and pck index loaded, so it must not start the game.
+    private volatile bool _restartRequired;
+    public string LaunchText => InGameMode && !_restartRequired ? "PLAY" : "RESTART APP";
+
     public string AccountName => _credentialStore.AccountName;
     public string SavedAccountName => _credentialStore.AccountName;
     public string SavedRefreshToken => _credentialStore.RefreshToken;
@@ -238,6 +244,7 @@ public class LauncherModel : IDisposable
 
         try
         {
+            _restartRequired = true;
             await Task.Run(() => _downloader.DownloadAsync(_downloadCts.Token));
             DownloadCompleted?.Invoke();
         }
@@ -343,7 +350,7 @@ public class LauncherModel : IDisposable
             LauncherPatches.SavedRefreshToken = _credentialStore.RefreshToken;
         }
 
-        if (_launchTcs != null)
+        if (_launchTcs != null && !_restartRequired)
             _launchTcs.TrySetResult(true);
         else
         {
@@ -364,6 +371,7 @@ public class LauncherModel : IDisposable
             var progress = new Progress<OfflineFiles.CopyProgress>(p =>
                 OfflineCopyProgressChanged?.Invoke(p)
             );
+            _restartRequired = true;
             await Task.Run(() => OfflineFiles.CopyToGameDirAsync(_dataDir, progress));
             OfflineCopyCompleted?.Invoke();
         }

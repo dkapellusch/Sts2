@@ -58,37 +58,76 @@ public static class ModEntry
 
         _harmony = new Harmony("com.sts2mobile");
 
-        // Game patches require sts2.dll; if missing, fall through to standalone launcher.
+        // Each group is isolated so one failure can't take the launcher down with it.
+        // Keep the lambdas: before the first download sts2.dll is missing, and naming a
+        // patch class with game-typed fields (ModelDbInitPatch) directly in this method
+        // aborts the process before any try/catch here can run.
+        ApplyGroup("BaseLibCompatPatches", () => BaseLibCompatPatches.Apply(_harmony));
+        ApplyGroup("DeferredModPatchQueue", () => DeferredModPatchQueue.Apply(_harmony));
+        ApplyGroup("ModelDbInitPatch", () => ModelDbInitPatch.Apply(_harmony));
+        ApplyGroup("PlatformPatches", () => PlatformPatches.Apply(_harmony));
+        ApplyGroup("SettingsPatches", () => SettingsPatches.Apply(_harmony));
+        ApplyGroup("FontSubstitutionPatches", () => FontSubstitutionPatches.Apply(_harmony));
+        ApplyGroup("UiScalePatches", () => UiScalePatches.Apply(_harmony));
+        ApplyGroup("MobileLayoutPatches", () => MobileLayoutPatches.Apply(_harmony));
+        ApplyGroup("EventLayoutPatches", () => EventLayoutPatches.Apply(_harmony));
+        ApplyGroup("MerchantLayoutPatches", () => MerchantLayoutPatches.Apply(_harmony));
+        ApplyGroup("AppLifecyclePatches", () => AppLifecyclePatches.Apply(_harmony));
+        ApplyGroup("TouchInputPatches", () => TouchInputPatches.Apply(_harmony));
+        ApplyGroup("CardRewardPatches", () => CardRewardPatches.Apply(_harmony));
+        ApplyGroup("EarlyAccessDisclaimerPatches", () => EarlyAccessDisclaimerPatches.Apply(_harmony));
+        ApplyGroup("FeedbackScreenPatches", () => FeedbackScreenPatches.Apply(_harmony));
+        ApplyGroup("CombatBackgroundPatches", () => CombatBackgroundPatches.Apply(_harmony));
+        ApplyGroup("LanMultiplayerPatcher", () => LanMultiplayerPatcher.Apply(_harmony));
+        ApplyGroup("ModLoaderPatches", () => ModLoaderPatches.Apply(_harmony));
+        ApplyGroup("LauncherPatches", () => LauncherPatches.Apply(_harmony));
+        ApplyGroup("SaveDiagnosticPatches", () => SaveDiagnosticPatches.Apply(_harmony));
+
+        // sts2.dll missing, or the startup hook failed: the game can't show our launcher.
+        if (!LauncherHooked())
+        {
+            ScheduleStandaloneLauncher();
+            return;
+        }
+
+        PatchHelper.Log("All game patches applied.");
+        Callable.From(ShowLauncherIfNoGamePck).CallDeferred();
+    }
+
+    private static void ApplyGroup(string name, Action apply)
+    {
         try
         {
-            BaseLibCompatPatches.Apply(_harmony);
-            DeferredModPatchQueue.Apply(_harmony);
-            ModelDbInitPatch.Apply(_harmony);
-            PlatformPatches.Apply(_harmony);
-            SettingsPatches.Apply(_harmony);
-            FontSubstitutionPatches.Apply(_harmony);
-            UiScalePatches.Apply(_harmony);
-            MobileLayoutPatches.Apply(_harmony);
-            EventLayoutPatches.Apply(_harmony);
-            MerchantLayoutPatches.Apply(_harmony);
-            AppLifecyclePatches.Apply(_harmony);
-            TouchInputPatches.Apply(_harmony);
-            CardRewardPatches.Apply(_harmony);
-            EarlyAccessDisclaimerPatches.Apply(_harmony);
-            FeedbackScreenPatches.Apply(_harmony);
-            CombatBackgroundPatches.Apply(_harmony);
-            LanMultiplayerPatcher.Apply(_harmony);
-            ModLoaderPatches.Apply(_harmony);
-            LauncherPatches.Apply(_harmony);
-            SaveDiagnosticPatches.Apply(_harmony);
-
-            PatchHelper.Log("All game patches applied.");
+            apply();
         }
         catch (Exception ex)
         {
-            PatchHelper.Log($"Game patches skipped (files not present): {ex.Message}");
-            ScheduleStandaloneLauncher();
+            PatchHelper.Log($"Patch group {name} failed: {ex}");
         }
+    }
+
+    // Separate method so a missing sts2.dll surfaces as a catchable exception.
+    private static bool LauncherHooked()
+    {
+        try
+        {
+            return LauncherPatches.StartupHooked;
+        }
+        catch (Exception ex)
+        {
+            PatchHelper.Log($"Launcher hook unavailable: {ex.Message}");
+            return false;
+        }
+    }
+
+    // An interrupted first download can leave sts2.dll without the pck. Patches
+    // then apply, but the bootstrap pack is running and NGame never starts, so
+    // nothing would ever show the launcher. Mirrors GodotApp.getCommandLine().
+    private static void ShowLauncherIfNoGamePck()
+    {
+        var pck = System.IO.Path.Combine(OS.GetDataDir(), "game", "SlayTheSpire2.pck");
+        if (!System.IO.File.Exists(pck))
+            CreateStandaloneLauncher();
     }
 
     private static void ScheduleStandaloneLauncher()
