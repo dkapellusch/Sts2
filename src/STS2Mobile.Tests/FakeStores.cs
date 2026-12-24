@@ -1,5 +1,6 @@
 using System;
-using System.Collections.Generic;
+using System.Collections.Concurrent;
+using System.Linq;
 using System.Threading.Tasks;
 using MegaCrit.Sts2.Core.Saves;
 
@@ -9,8 +10,8 @@ namespace STS2Mobile.Tests;
 // which operations the sync logic performed.
 public class FakeLocalStore : ISaveStore
 {
-    public readonly Dictionary<string, string> Files = new();
-    public readonly Dictionary<string, DateTimeOffset> Timestamps = new();
+    public readonly ConcurrentDictionary<string, string> Files = new();
+    public readonly ConcurrentDictionary<string, DateTimeOffset> Timestamps = new();
     public int Reads;
     public int Writes;
 
@@ -42,11 +43,15 @@ public class FakeLocalStore : ISaveStore
 
     public bool DirectoryExists(string path) => true;
 
-    public void DeleteFile(string path) => Files.Remove(path);
+    public void DeleteFile(string path) => Files.TryRemove(path, out _);
 
     public void RenameFile(string s, string d) => throw new NotImplementedException();
 
-    public string[] GetFilesInDirectory(string d) => Array.Empty<string>();
+    public string[] GetFilesInDirectory(string d) =>
+        Files
+            .Keys.Where(p => p.StartsWith(d + "/") && !p[(d.Length + 1)..].Contains('/'))
+            .Select(p => p[(d.Length + 1)..])
+            .ToArray();
 
     public string[] GetDirectoriesInDirectory(string d) => Array.Empty<string>();
 

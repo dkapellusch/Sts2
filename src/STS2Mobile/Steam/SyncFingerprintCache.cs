@@ -4,6 +4,7 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 
 namespace STS2Mobile.Steam;
 
@@ -29,6 +30,8 @@ public sealed class SyncFingerprintCache
     private readonly Dictionary<string, Entry> _entries;
     private readonly string _filePath;
     private readonly object _lock = new();
+    private readonly object _saveLock = new();
+    private int _saveNeeded;
 
     private SyncFingerprintCache(string filePath, Dictionary<string, Entry> entries)
     {
@@ -98,7 +101,19 @@ public sealed class SyncFingerprintCache
             Save();
     }
 
+    // Many files are recorded at once during a sync. While one thread writes,
+    // the others only leave a note, and the next writer covers them all.
     private void Save()
+    {
+        Interlocked.Exchange(ref _saveNeeded, 1);
+        lock (_saveLock)
+        {
+            if (Interlocked.Exchange(ref _saveNeeded, 0) == 1)
+                Write();
+        }
+    }
+
+    private void Write()
     {
         try
         {

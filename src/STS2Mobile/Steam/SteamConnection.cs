@@ -11,8 +11,19 @@ public enum ConnectionState
     Idle,
     Connecting,
     Connected,
-    Draining,
     Backoff,
+}
+
+// Steam answered a request with something other than OK.
+public class SteamRequestException : InvalidOperationException
+{
+    public EResult Result { get; }
+
+    public SteamRequestException(string method, EResult result)
+        : base($"Cloud.{method} failed: {result}")
+    {
+        Result = result;
+    }
 }
 
 // General-purpose on-demand Steam connection. Connects when a handler is accessed,
@@ -20,20 +31,26 @@ public enum ConnectionState
 // Reuses the same SteamClient instance across reconnects for handler/service persistence.
 //
 // State machine:
-//   Idle → Connecting       : Handler property accessed
+//   Idle → Connecting       : Handler property accessed or RPC sent
 //   Connecting → Connected  : Auth succeeds
 //   Connecting → Backoff    : Connect/auth fails
-//   Connected → Connected   : Handler accessed (resets idle timer)
-//   Connected → Idle        : Idle timeout, no pending work
-//   Connected → Draining    : Flush requested
+//   Connected → Idle        : Idle timeout or Disconnect, or an RPC got no answer
 //   Connected → Backoff     : WebSocket drops
-//   Draining → Idle         : Pending RPCs complete
-//   Backoff → Connecting    : Backoff expires, work pending
-//   Backoff → Idle          : Backoff expires, no work pending
+//   Backoff → Connecting    : Next use, once the backoff has passed
 public class SteamConnection : IDisposable
 {
     private const int MaxBackoffMs = 32_000;
     private const int ConnectTimeoutMs = 15_000;
+    private const int MaxConcurrentRpcs = 6;
+
+    // SteamKit cancels a job after 10 s, except one sent just as the connection
+    // closes: nothing would ever complete that one.
+    private static readonly TimeSpan RpcTimeout = TimeSpan.FromSeconds(20);
+
+    // Steam allows one session per account, address and login ID, and SteamKit's
+    // default ID is the same for every session on the device. Without this the
+    // launcher's connection and the cloud's log each other out.
+    private readonly uint _loginId = (uint)Random.Shared.Next(1, int.MaxValue);
 
     private readonly string _accountName;
     private readonly string _refreshToken;
@@ -47,17 +64,24 @@ public class SteamConnection : IDisposable
     private readonly SteamUnifiedMessages _unifiedMessages;
 
     private Thread _callbackThread;
-    private volatile bool _callbackRunning;
+    private CancellationTokenSource _callbackStop;
 
+    // Held while connecting or disconnecting. Steam callbacks never take it.
     private readonly object _stateLock = new();
-    private readonly SemaphoreSlim _sendLock = new(1, 1);
+    private readonly SemaphoreSlim _rpcSlots = new(MaxConcurrentRpcs);
     private readonly ManualResetEventSlim _connectedGate = new(false);
-    private Timer _idleTimer;
+    private readonly Timer _idleTimer;
     private int _backoffMs;
-    private Exception _connectError;
-    private volatile int _idleSuspendCount;
+    private long _retryAt;
+    private volatile Exception _connectError;
+    private int _idleSuspendCount;
+    private int _activeRpcs;
+    private volatile int _connectAttempts;
+    private volatile int _sessionNumber;
+    private volatile bool _disposed;
+    private volatile ConnectionState _state = ConnectionState.Idle;
 
-    public ConnectionState State { get; private set; } = ConnectionState.Idle;
+    public ConnectionState State => _state;
     public ulong AppAccessToken { get; set; }
 
     public SteamClient Client => _client;
@@ -86,6 +110,7 @@ public class SteamConnection : IDisposable
         _accountName = accountName;
         _refreshToken = refreshToken;
         _defaultIdleTimeoutMs = idleTimeoutMs;
+        _idleTimer = new Timer(_ => OnIdle(), null, Timeout.Infinite, Timeout.Infinite);
 
         var config = SteamConfiguration.Create(b => b.WithProtocolTypes(ProtocolTypes.WebSocket));
         _client = new SteamClient(config);
@@ -104,106 +129,139 @@ public class SteamConnection : IDisposable
                     Username = _accountName,
                     AccessToken = _refreshToken,
                     ShouldRememberPassword = true,
+                    LoginID = _loginId,
                 }
             );
         });
 
-        _callbackManager.Subscribe<SteamClient.DisconnectedCallback>(_ =>
+        _callbackManager.Subscribe<SteamClient.DisconnectedCallback>(cb =>
         {
             if (State == ConnectionState.Connected)
             {
                 PatchHelper.Log("[Connection] Dropped unexpectedly");
                 EnterBackoff();
             }
+            else if (State == ConnectionState.Connecting && !cb.UserInitiated)
+            {
+                // Fail now instead of waiting out the timeout, e.g. when offline.
+                _connectError ??= new SteamUnavailableException("Could not connect to Steam");
+                _connectedGate.Set();
+            }
+        });
+
+        // Steam ended the login but may leave the socket open. Requests sent now
+        // would be anonymous, so log in again before the next one.
+        _callbackManager.Subscribe<SteamUser.LoggedOffCallback>(cb =>
+        {
+            if (State == ConnectionState.Connected)
+            {
+                PatchHelper.Log($"[Connection] Logged off by Steam: {cb.Result}");
+                EnterBackoff();
+            }
         });
 
         _callbackManager.Subscribe<SteamUser.LoggedOnCallback>(cb =>
         {
-            if (cb.Result == EResult.OK)
-                _connectedGate.Set();
-            else
-            {
-                _connectError = new InvalidOperationException($"Login failed: {cb.Result}");
-                _connectedGate.Set();
-            }
+            if (cb.Result != EResult.OK)
+                _connectError = new SteamUnavailableException($"Login failed: {cb.Result}")
+                {
+                    LoginRejected = cb.Result
+                        is EResult.InvalidPassword
+                            or EResult.AccessDenied
+                            or EResult.Expired
+                            or EResult.Revoked
+                            or EResult.AccountDisabled,
+                };
+            _connectedGate.Set();
         });
     }
 
-    // Sends a CCloud RPC. Connects on demand, resets idle timer, retries on
-    // transient connection failure.
+    // Sends a CCloud RPC, connecting first if needed. Never blocks the caller.
     public async Task<TResult> SendCloud<TRequest, TResult>(string method, TRequest request)
         where TRequest : ProtoBuf.IExtensible, new()
         where TResult : ProtoBuf.IExtensible, new()
     {
-        EnsureConnected();
-        ResetIdleTimer();
-
-        await _sendLock.WaitAsync().ConfigureAwait(false);
+        await _rpcSlots.WaitAsync().ConfigureAwait(false);
+        Interlocked.Increment(ref _activeRpcs);
         try
         {
-            var job = _unifiedMessages.SendMessage<TRequest, TResult>($"Cloud.{method}#1", request);
-            var response = await job.ToTask().ConfigureAwait(false);
+            if (State != ConnectionState.Connected)
+                await Task.Run(EnsureConnected).ConfigureAwait(false);
+
+            var session = _sessionNumber;
+            SteamUnifiedMessages.ServiceMethodResponse<TResult> response;
+            try
+            {
+                response = await _unifiedMessages
+                    .SendMessage<TRequest, TResult>($"Cloud.{method}#1", request)
+                    .ToTask()
+                    .WaitAsync(RpcTimeout)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+                when (ex is OperationCanceledException or TimeoutException or AsyncJobFailedException)
+            {
+                // No answer: the connection is probably dead (the phone slept or
+                // changed networks). Start a new one for whoever comes next.
+                CloseSession(session, "no answer from Steam");
+                throw new OperationCanceledException($"Cloud.{method}: no answer from Steam", ex);
+            }
+
             if (response.Result != EResult.OK)
-                throw new InvalidOperationException($"Cloud.{method} failed: {response.Result}");
+                throw new SteamRequestException(method, response.Result);
             return response.Body;
         }
         finally
         {
-            _sendLock.Release();
+            Interlocked.Decrement(ref _activeRpcs);
+            _rpcSlots.Release();
+            ResetIdleTimer();
         }
     }
 
-    public void SuspendIdleTimeout()
-    {
-        Interlocked.Increment(ref _idleSuspendCount);
-        _idleTimer?.Dispose();
-        _idleTimer = null;
-    }
+    public void SuspendIdleTimeout() => Interlocked.Increment(ref _idleSuspendCount);
 
     public void ResumeIdleTimeout()
     {
-        if (Interlocked.Decrement(ref _idleSuspendCount) <= 0)
-        {
-            _idleSuspendCount = 0;
-            if (State == ConnectionState.Connected)
-                ResetIdleTimer();
-        }
+        Interlocked.Decrement(ref _idleSuspendCount);
+        ResetIdleTimer();
     }
 
-    // Enters Draining state: waits for pending RPCs to complete, then disconnects.
+    // Closes the connection; the next use opens a new one.
+    public void Disconnect() => CloseSession(_sessionNumber, "not needed for now");
+
+    // Lets running RPCs finish, up to 5 s, then disconnects.
     public void Flush()
     {
-        lock (_stateLock)
-        {
-            if (State != ConnectionState.Connected)
-                return;
-            State = ConnectionState.Draining;
-            _idleTimer?.Dispose();
-            _idleTimer = null;
-        }
-
-        PatchHelper.Log("[Connection] Draining...");
-
-        if (_sendLock.Wait(5000))
-        {
-            _sendLock.Release();
-            Teardown();
-            TransitionTo(ConnectionState.Idle);
-            PatchHelper.Log("[Connection] Drain complete, disconnected");
-        }
-        else
-        {
-            PatchHelper.Log("[Connection] Drain timed out, forcing disconnect");
-            Teardown();
-            TransitionTo(ConnectionState.Idle);
-        }
+        var deadline = Environment.TickCount64 + 5000;
+        while (Volatile.Read(ref _activeRpcs) > 0 && Environment.TickCount64 < deadline)
+            Thread.Sleep(50);
+        Disconnect();
     }
 
     public void Dispose()
     {
+        _disposed = true; // running requests may finish, but nothing reconnects
         Flush();
-        _sendLock.Dispose();
-        _connectedGate.Dispose();
+        lock (_stateLock)
+        {
+            TransitionTo(ConnectionState.Idle);
+            Teardown();
+            Monitor.PulseAll(_stateLock);
+        }
+        _idleTimer.Dispose();
+    }
+
+    private void CloseSession(int session, string reason)
+    {
+        lock (_stateLock)
+        {
+            if (session != _sessionNumber || State != ConnectionState.Connected)
+                return;
+            PatchHelper.Log($"[Connection] Disconnecting: {reason}");
+            TransitionTo(ConnectionState.Idle);
+            Teardown();
+        }
     }
 
     private void EnsureConnected()
@@ -214,70 +272,79 @@ public class SteamConnection : IDisposable
             return;
         }
 
+        var attempts = _connectAttempts;
         lock (_stateLock)
         {
-            if (State == ConnectionState.Connected)
+            while (true)
             {
-                ResetIdleTimer();
-                return;
+                // Someone else tried while we waited: share the outcome.
+                if (State != ConnectionState.Connected && attempts != _connectAttempts)
+                    throw _connectError
+                        ?? new SteamUnavailableException("Could not connect to Steam");
+                if (_disposed && State != ConnectionState.Connected)
+                    throw new SteamUnavailableException("The connection is no longer needed");
+                var wait = _retryAt - Environment.TickCount64;
+                if (State != ConnectionState.Backoff || wait <= 0)
+                    break;
+                Monitor.Wait(_stateLock, (int)wait);
             }
 
-            if (State == ConnectionState.Backoff)
-            {
-                PatchHelper.Log($"[Connection] Waiting {_backoffMs}ms backoff before reconnect...");
-                Monitor.Exit(_stateLock);
-                Thread.Sleep(_backoffMs);
-                Monitor.Enter(_stateLock);
-            }
-
-            _connectError = null;
-            _connectedGate.Reset();
-            TransitionTo(ConnectionState.Connecting);
-
-            try
-            {
-                StartCallbackThread();
-                _client.Connect();
-            }
-            catch (Exception ex)
-            {
-                PatchHelper.Log($"[Connection] Connect failed: {ex.Message}");
-                EnterBackoff();
-                throw;
-            }
-
-            if (!_connectedGate.Wait(ConnectTimeoutMs))
-            {
-                PatchHelper.Log("[Connection] Connect timed out");
-                Teardown();
-                EnterBackoff();
-                throw new TimeoutException("Steam connection timed out");
-            }
-
-            if (_connectError != null)
-            {
-                Teardown();
-                EnterBackoff();
-                throw _connectError;
-            }
-
-            _backoffMs = 0;
-            TransitionTo(ConnectionState.Connected);
+            if (State != ConnectionState.Connected)
+                Connect();
             ResetIdleTimer();
-            PatchHelper.Log("[Connection] Connected to Steam");
         }
+    }
+
+    // Caller holds _stateLock.
+    private void Connect()
+    {
+        // Discard what is left of the last session, or its disconnect would be
+        // mistaken for a failure of this attempt.
+        if (_callbackThread is not { IsAlive: true })
+            _callbackManager.RunCallbacks();
+
+        _connectError = null;
+        _connectedGate.Reset();
+        TransitionTo(ConnectionState.Connecting);
+
+        try
+        {
+            StartCallbackThread();
+            _client.Connect();
+            if (!_connectedGate.Wait(ConnectTimeoutMs))
+                _connectError = new SteamUnavailableException("Steam connection timed out");
+        }
+        catch (Exception ex)
+        {
+            _connectError = new SteamUnavailableException(ex.Message);
+        }
+        _connectAttempts++;
+
+        if (_connectError != null)
+        {
+            PatchHelper.Log($"[Connection] {_connectError.Message}");
+            EnterBackoff();
+            Teardown();
+            throw _connectError;
+        }
+
+        _backoffMs = 0;
+        _sessionNumber++;
+        TransitionTo(ConnectionState.Connected);
+        PatchHelper.Log("[Connection] Connected to Steam");
     }
 
     private void StartCallbackThread()
     {
-        if (_callbackThread != null && _callbackThread.IsAlive)
+        if (_callbackThread is { IsAlive: true })
             return;
 
-        _callbackRunning = true;
+        var stop = new CancellationTokenSource();
+        _callbackStop = stop;
         _callbackThread = new Thread(() =>
         {
-            while (_callbackRunning)
-                _callbackManager.RunWaitCallbacks(TimeSpan.FromSeconds(1));
+            while (!stop.IsCancellationRequested)
+                _callbackManager.RunWaitCallbacks(TimeSpan.FromMilliseconds(200));
         })
         {
             IsBackground = true,
@@ -288,7 +355,7 @@ public class SteamConnection : IDisposable
 
     private void Teardown()
     {
-        _callbackRunning = false;
+        _callbackStop?.Cancel();
         try
         {
             _steamUser?.LogOff();
@@ -299,40 +366,34 @@ public class SteamConnection : IDisposable
             _client?.Disconnect();
         }
         catch { }
-        _callbackThread?.Join(2000);
+        if (Thread.CurrentThread != _callbackThread)
+            _callbackThread?.Join(2000);
         _callbackThread = null;
     }
 
     private void EnterBackoff()
     {
         _backoffMs = _backoffMs == 0 ? 2000 : Math.Min(_backoffMs * 2, MaxBackoffMs);
+        _retryAt = Environment.TickCount64 + _backoffMs;
         TransitionTo(ConnectionState.Backoff);
     }
 
     private void ResetIdleTimer()
     {
-        if (_idleSuspendCount > 0)
-            return;
-
-        _idleTimer?.Dispose();
-        _idleTimer = new Timer(
-            _ =>
-            {
-                if (State == ConnectionState.Connected)
-                {
-                    PatchHelper.Log("[Connection] Idle timeout, disconnecting");
-                    Teardown();
-                    TransitionTo(ConnectionState.Idle);
-                }
-            },
-            null,
-            _defaultIdleTimeoutMs,
-            Timeout.Infinite
-        );
+        try
+        {
+            _idleTimer.Change(_defaultIdleTimeoutMs, Timeout.Infinite);
+        }
+        catch (ObjectDisposedException) { }
     }
 
-    private void TransitionTo(ConnectionState newState)
+    private void OnIdle()
     {
-        State = newState;
+        if (Volatile.Read(ref _activeRpcs) > 0 || Volatile.Read(ref _idleSuspendCount) > 0)
+            ResetIdleTimer();
+        else
+            CloseSession(_sessionNumber, "idle");
     }
+
+    private void TransitionTo(ConnectionState newState) => _state = newState;
 }

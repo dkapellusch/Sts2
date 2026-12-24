@@ -11,7 +11,7 @@ An Android launcher for Slay the Spire 2, built on a custom Godot 4.5.1 engine w
 - **Game file download**  
   Depot download directly from Steam, with update checking.
 - **Cloud saves**  
-  Full Steam cloud sync via SteamKit2's CCloud API, with timestamp-aware conflict resolution and non-blocking background uploads.
+  Full Steam cloud sync via SteamKit2's CCloud API. Saves download in the background while the launcher is open and upload in the background while you play, including for a short while after you leave the app. Only changed files are transferred, and a newer save from another device is never overwritten blindly.
 - **Mobile adaptation**  
   Touch input, UI scaling, layout adjustments, and app lifecycle handling via Harmony runtime patches.
 - **LAN multiplayer**  

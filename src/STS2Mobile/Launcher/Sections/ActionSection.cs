@@ -145,10 +145,11 @@ public class ActionSection : VBoxContainer
         _updateButton.Visible = false;
     }
 
-    public void SetPushPullDisabled(bool disabled)
+    public void SetTransferring(bool transferring)
     {
-        _pushButton.Disabled = disabled;
-        _pullButton.Disabled = disabled;
+        _pushButton.Disabled = transferring;
+        _pullButton.Disabled = transferring;
+        _launchButton.Disabled = transferring;
     }
 
     public void SetUpdateButtonText(string text) => _updateButton.Text = text;

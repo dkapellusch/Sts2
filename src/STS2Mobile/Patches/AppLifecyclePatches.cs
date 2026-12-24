@@ -1,5 +1,6 @@
 using System;
 using System.Reflection;
+using System.Threading.Tasks;
 using Godot;
 using HarmonyLib;
 using STS2Mobile.Steam;
@@ -79,15 +80,9 @@ public static class AppLifecyclePatches
             var node = (Node)__instance;
             node.GetTree().Paused = true;
 
-            // Flush pending cloud writes before the OS may kill the process
-            try
-            {
-                SteamKit2CloudSaveStore.Instance?.Flush(5000);
-            }
-            catch (Exception ex)
-            {
-                PatchHelper.Log($"Cloud flush on background failed: {ex.Message}");
-            }
+            // Uploads carry on in the background; UploadJobService keeps Android
+            // from freezing the app until they are done.
+            CloudSession.Ready?.OnBackground();
 
             PatchHelper.Log("App backgrounded: audio muted, SceneTree paused");
         }
@@ -180,6 +175,7 @@ public static class AppLifecyclePatches
             }
 
             tree.Paused = false;
+            CloudSession.Ready?.OnForeground();
 
             // Restore FMOD and Godot audio to user's saved volume levels
             int masterBus = AudioServer.GetBusIndex("Master");
@@ -237,22 +233,20 @@ public static class AppLifecyclePatches
     }
 
     // Replaces the default quit (force-kill) with a clean app restart via GodotApp.
-    // Saves are already written by the original Quit() callers before this runs.
     public static bool QuitPrefix(object __instance)
     {
         try
         {
-            try
-            {
-                SteamKit2CloudSaveStore.Instance?.Flush(5000);
-            }
-            catch { }
-
             PatchHelper.Log("NGame.Quit intercepted, restarting app");
-            var jcw = Engine.GetSingleton("JavaClassWrapper");
-            var wrapper = (GodotObject)jcw.Call("wrap", "com.game.sts2launcher.GodotApp");
-            var godotApp = (GodotObject)wrapper.Call("getInstance");
-            godotApp.Call("restartApp");
+            SaveBeforeQuit();
+            var store = CloudSession.Ready;
+            if (store is { HasUploads: true })
+            {
+                ((Node)__instance).GetTree().Paused = true; // no input while we wait
+                _ = RestartWhenUploaded(store);
+            }
+            else
+                RestartApp();
             return false;
         }
         catch (Exception ex)
@@ -260,5 +254,46 @@ public static class AppLifecyclePatches
             PatchHelper.Log($"QuitPrefix failed, falling back to default: {ex.Message}");
             return true;
         }
+    }
+
+    // The saves NGame.Quit makes, which the prefix skips along with the rest.
+    private static void SaveBeforeQuit()
+    {
+        try
+        {
+            var saves = MegaCrit.Sts2.Core.Saves.SaveManager.Instance;
+            saves.SaveSettings();
+            if (saves.IsProfileInitialized)
+            {
+                saves.SavePrefsFile();
+                saves.SaveProgressFile();
+                saves.SaveProfile();
+            }
+        }
+        catch (Exception ex)
+        {
+            PatchHelper.Log($"Saving before quit failed: {ex}");
+        }
+    }
+
+    // Whatever does not make it in time is resumed by the launcher.
+    private static async Task RestartWhenUploaded(SteamKit2CloudSaveStore store)
+    {
+        try
+        {
+            await store.DrainAsync(5000);
+        }
+        catch (Exception ex)
+        {
+            PatchHelper.Log($"Waiting for uploads failed: {ex.Message}");
+        }
+        RestartApp();
+    }
+
+    private static void RestartApp()
+    {
+        var jcw = Engine.GetSingleton("JavaClassWrapper");
+        var wrapper = (GodotObject)jcw.Call("wrap", "com.game.sts2launcher.GodotApp");
+        ((GodotObject)wrapper.Call("getInstance")).Call("restartApp");
     }
 }

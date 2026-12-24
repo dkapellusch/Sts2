@@ -54,6 +54,11 @@ public class LauncherUI : Control
 
     public Task WaitForLaunch() => _model.WaitForLaunch();
 
+    private volatile string _busy;
+
+    // Replaces the buttons with a status line for good. Callable from any thread.
+    public void ShowBusy(string status) => _busy = status;
+
     private void OnProcessFrame()
     {
         while (_mainThreadQueue.TryDequeue(out var action))
@@ -66,6 +71,14 @@ public class LauncherUI : Control
             {
                 PatchHelper.Log($"UI update error: {ex.Message}");
             }
+        }
+
+        // Every frame, because an update check that finishes now would bring its
+        // button back.
+        if (_busy != null)
+        {
+            _view.HideAllSections();
+            _view.SetStatus(_busy);
         }
 
         _view?.UpdateKeyboardOffset();

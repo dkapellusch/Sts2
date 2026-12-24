@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using Godot;
 using STS2Mobile.Patches;
@@ -172,6 +173,7 @@ public class LauncherController
                     break;
                 }
                 _view.SetStatus($"Welcome back, {_model.AccountName}");
+                StartCloudFetch();
                 var text = _model.LaunchText;
                 _view.Actions.ShowLaunch(text, showCloudSync: true, showUpdate: true);
                 _view.Branch.ShowIfPopulated();
@@ -273,6 +275,7 @@ public class LauncherController
                 _view.SetStatus($"Logged in as {_model.AccountName}");
                 if (LauncherModel.GameFilesReady())
                 {
+                    StartCloudFetch();
                     var text = _model.LaunchText;
                     _view.Actions.ShowLaunch(text, showCloudSync: true, showUpdate: true);
                 }
@@ -456,6 +459,48 @@ public class LauncherController
     {
         LauncherModel.SaveCloudSyncPref(pressed);
         LauncherPatches.CloudSyncEnabled = pressed;
+        if (pressed)
+            StartCloudFetch();
+    }
+
+    // Fetches the cloud saves while the player is still in the launcher. Without
+    // the game (InGameMode false) CloudSession's types can't be loaded.
+    private void StartCloudFetch()
+    {
+        try
+        {
+            if (LauncherPatches.CloudSyncEnabled && _model.InGameMode)
+                StartCloudSession();
+        }
+        catch (Exception ex)
+        {
+            PatchHelper.Log($"[Cloud] Could not start fetching saves: {ex.Message}");
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void StartCloudSession() =>
+        CloudSession.Start(LauncherPatches.SavedAccountName, LauncherPatches.SavedRefreshToken);
+
+    // Runs a manual push or pull in the background and reports the outcome.
+    // The game can't start meanwhile, it would use the same files.
+    private async void RunCloudTransfer(string name, Func<Task<bool>> transfer)
+    {
+        _view.Actions.SetTransferring(true);
+        string result;
+        try
+        {
+            result = await transfer() ? $"{name} complete." : $"{name} incomplete, see above.";
+        }
+        catch (Exception ex)
+        {
+            result = $"{name} failed: {ex.Message}";
+        }
+        _runOnMainThread(() =>
+        {
+            _view.AppendLog(result);
+            _view.Actions.SetTransferring(false);
+        });
     }
 
     private void OnCloudPushPressed()
@@ -464,20 +509,15 @@ public class LauncherController
             "Push local saves to cloud?\nThis will overwrite your cloud saves.",
             () =>
             {
-                _view.Actions.SetPushPullDisabled(true);
                 _view.AppendLog("Pushing local saves to cloud...");
-                Task.Run(async () =>
-                {
-                    await CloudSyncCoordinator.ManualPushAllAsync(
-                        LauncherPatches.SavedAccountName,
-                        LauncherPatches.SavedRefreshToken
-                    );
-                    _runOnMainThread(() =>
-                    {
-                        _view.AppendLog("Push complete.");
-                        _view.Actions.SetPushPullDisabled(false);
-                    });
-                });
+                RunCloudTransfer(
+                    "Push",
+                    () =>
+                        CloudSession.PushAsync(
+                            LauncherPatches.SavedAccountName,
+                            LauncherPatches.SavedRefreshToken
+                        )
+                );
             }
         );
     }
@@ -488,20 +528,15 @@ public class LauncherController
             "Pull cloud saves to local?\nThis will overwrite your local saves.",
             () =>
             {
-                _view.Actions.SetPushPullDisabled(true);
                 _view.AppendLog("Pulling cloud saves to local...");
-                Task.Run(async () =>
-                {
-                    await CloudSyncCoordinator.ManualPullAllAsync(
-                        LauncherPatches.SavedAccountName,
-                        LauncherPatches.SavedRefreshToken
-                    );
-                    _runOnMainThread(() =>
-                    {
-                        _view.AppendLog("Pull complete.");
-                        _view.Actions.SetPushPullDisabled(false);
-                    });
-                });
+                RunCloudTransfer(
+                    "Pull",
+                    () =>
+                        CloudSession.PullAsync(
+                            LauncherPatches.SavedAccountName,
+                            LauncherPatches.SavedRefreshToken
+                        )
+                );
             }
         );
     }

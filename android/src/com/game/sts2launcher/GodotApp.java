@@ -70,6 +70,9 @@ public class GodotApp extends GodotActivity {
 		instance = this;
 		startCrashLog();
 		setTempDir();
+		// Left behind if Android killed the app during an upload.
+		UploadJobService.marker(this).delete();
+		UploadJobService.uploaderRunning = true;
 		gameDir = new File(getFilesDir(), "game").getAbsolutePath();
 
 		SplashScreen.installSplashScreen(this);
@@ -403,6 +406,12 @@ public class GodotApp extends GodotActivity {
 	public void onGodotMainLoopStarted() {
 		super.onGodotMainLoopStarted();
 		runOnUiThread(updateWindowAppearance);
+	}
+
+	@Override
+	protected void onStop() {
+		UploadJobService.scheduleIfUploading(this);
+		super.onStop();
 	}
 
 	@Override

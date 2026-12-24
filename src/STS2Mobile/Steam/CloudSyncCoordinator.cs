@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using MegaCrit.Sts2.Core.Saves;
 using MegaCrit.Sts2.Core.Saves.Managers;
@@ -13,8 +16,17 @@ public static class CloudSyncCoordinator
 {
     private const int MaxBackups = 50;
     private const int HistoryFileLimit = 100;
+    private const int ParallelFiles = 6;
+    private const int ManualPushTimeoutMs = 120_000;
 
     internal static bool LocalBackupEnabled;
+
+    // Backups are written from background threads, but the permission can only
+    // be asked for on the main thread.
+    private static volatile bool _canWriteBackups;
+
+    public static void CheckBackupPermission() =>
+        _canWriteBackups = LocalBackupEnabled && AppPaths.HasStoragePermission();
 
     public static async Task PushFileAsync(ISaveStore local, ICloudSaveStore cloud, string path)
     {
@@ -44,7 +56,7 @@ public static class CloudSyncCoordinator
             return;
 
         string cloudContent = await cloud.ReadFileAsync(path);
-        if (!IsUsableCloudContent(cloudContent))
+        if (!IsUsableContent(cloudContent))
         {
             PatchHelper.Log($"[Cloud] Pull: cloud {path} is empty or corrupt, keeping local");
             return;
@@ -61,42 +73,64 @@ public static class CloudSyncCoordinator
             BackupProgressFile(local, path);
         }
 
-        var pullTime = cloud.GetLastModifiedTime(path);
-        await local.WriteFileAsync(path, cloudContent);
-        local.SetLastModifiedTime(path, pullTime);
-        PatchHelper.Log($"[Cloud] Pull: downloaded {path}");
+        if (await WriteLocalAsync(local, cloud, path, cloudContent))
+            PatchHelper.Log($"[Cloud] Pull: downloaded {path}");
+    }
+
+    // Replaces a local save with the cloud's, unless the game has given up on
+    // the sync and may already be using the local one.
+    private static async Task<bool> WriteLocalAsync(
+        ISaveStore local,
+        ICloudSaveStore cloud,
+        string path,
+        string content
+    )
+    {
+        if (cloud is SteamKit2CloudSaveStore { IsSyncAbandoned: true })
+        {
+            PatchHelper.Log($"[Cloud] {path} arrived too late, keeping local for this session");
+            return false;
+        }
+        var time = cloud.GetLastModifiedTime(path);
+        await local.WriteFileAsync(path, content);
+        local.SetLastModifiedTime(path, time);
+        return true;
     }
 
     // Default fingerprint cache, created lazily under the app's private files
     // dir (a filename the push/pull save enumeration never matches, so it is
     // never itself synced to the cloud). Tests inject their own instance.
-    private static SyncFingerprintCache _defaultFingerprints;
-
-    private static SyncFingerprintCache GetDefaultFingerprints()
+    private static readonly Lazy<SyncFingerprintCache> _defaultFingerprints = new(() =>
     {
-        if (_defaultFingerprints == null)
-        {
-            var baseDir = Environment.GetEnvironmentVariable("HOME");
-            if (string.IsNullOrEmpty(baseDir))
-                baseDir = Path.GetTempPath();
-            _defaultFingerprints = SyncFingerprintCache.Load(
-                Path.Combine(baseDir, "cloud_sync_fingerprints.json")
-            );
-        }
-        return _defaultFingerprints;
-    }
+        var baseDir = Environment.GetEnvironmentVariable("HOME");
+        if (string.IsNullOrEmpty(baseDir))
+            baseDir = Path.GetTempPath();
+        return SyncFingerprintCache.Load(Path.Combine(baseDir, "cloud_sync_fingerprints.json"));
+    });
 
+    internal static SyncFingerprintCache DefaultFingerprints => _defaultFingerprints.Value;
+
+    // The game calls this on its main thread; reading, hashing and writing the
+    // files happens on the thread pool instead.
     public static Task AutoSyncFileAsync(ISaveStore local, ICloudSaveStore cloud, string path) =>
-        AutoSyncFileAsync(local, cloud, path, GetDefaultFingerprints());
+        Task.Run(async () =>
+        {
+            // The game went ahead without the sync, but its loop is still running.
+            if (cloud is SteamKit2CloudSaveStore { IsSyncAbandoned: true })
+                return;
+            await AutoSyncFileAsync(local, cloud, path, DefaultFingerprints);
+            if (path.EndsWith("/progress.save"))
+                await PushLocalOnlyHistoryAsync(local, cloud, path);
+        });
 
     // Uses content comparison only — timestamps are unreliable on mobile (game init
     // rewrites files, OS touches metadata). Progress/run files use SaveProgressComparer;
     // non-progress files default to cloud wins; history files sync bidirectionally.
     //
-    // The fingerprint cache short-circuits the download-and-compare: if the cloud
-    // metadata (size + server timestamp, already in memory from the one-shot
-    // enumeration) and the local content hash all match the last successful
-    // comparison, the pair is known identical and nothing is downloaded.
+    // Files whose checksum matches the one in Steam's file list are identical and
+    // never downloaded. The fingerprint cache does the same job for files Steam
+    // listed without a checksum: if the cloud's size and timestamp and the local
+    // content are those of the last successful comparison, nothing is downloaded.
     public static async Task AutoSyncFileAsync(
         ISaveStore local,
         ICloudSaveStore cloud,
@@ -106,7 +140,7 @@ public static class CloudSyncCoordinator
     {
         try
         {
-            if (cloud is SteamKit2CloudSaveStore { IsCacheLoaded: false })
+            if (cloud is SteamKit2CloudSaveStore { IsLoaded: false })
             {
                 PatchHelper.Log($"[Cloud] Sync: cloud list unavailable, leaving {path} alone");
                 return;
@@ -121,6 +155,17 @@ public static class CloudSyncCoordinator
                 int cloudSize = cloud.GetFileSize(path);
                 var cloudTime = cloud.GetLastModifiedTime(path);
 
+                var cloudSha = (cloud as SteamKit2CloudSaveStore)?.GetSha(path);
+                if (cloudSha != null)
+                {
+                    fingerprints = null;
+                    if (
+                        !IsCorrupt(localContent)
+                        && cloudSha == CloudFileCache.ShaOf(Encoding.UTF8.GetBytes(localContent))
+                    )
+                        return;
+                }
+
                 if (
                     !IsCorrupt(localContent)
                     && fingerprints != null
@@ -133,7 +178,7 @@ public static class CloudSyncCoordinator
 
                 string cloudContent = await cloud.ReadFileAsync(path);
 
-                if (!IsUsableCloudContent(cloudContent))
+                if (!IsUsableContent(cloudContent))
                 {
                     PatchHelper.Log($"[Cloud] Sync: cloud {path} is empty or corrupt, keeping local");
                     return;
@@ -143,8 +188,8 @@ public static class CloudSyncCoordinator
                 {
                     PatchHelper.Log($"[Cloud] Sync: local {path} is corrupt, pulling from cloud");
                     BackupProgressFile(local, path);
-                    await local.WriteFileAsync(path, cloudContent);
-                    local.SetLastModifiedTime(path, cloudTime);
+                    if (!await WriteLocalAsync(local, cloud, path, cloudContent))
+                        return;
                     fingerprints?.Record(path, cloudSize, cloudTime, cloudContent);
                     return;
                 }
@@ -156,14 +201,16 @@ public static class CloudSyncCoordinator
                     return;
                 }
 
-                var result = SaveProgressComparer.Compare(path, localContent, cloudContent);
+                var result = IsFinishedRun(local, path, cloudContent)
+                    ? CompareResult.LocalWins
+                    : SaveProgressComparer.Compare(path, localContent, cloudContent);
 
                 if (result == CompareResult.CloudWins)
                 {
                     PatchHelper.Log($"[Cloud] Sync: cloud wins for {path}");
                     BackupProgressFile(local, path);
-                    await local.WriteFileAsync(path, cloudContent);
-                    local.SetLastModifiedTime(path, cloudTime);
+                    if (!await WriteLocalAsync(local, cloud, path, cloudContent))
+                        return;
                     fingerprints?.Record(path, cloudSize, cloudTime, cloudContent);
                 }
                 else if (result == CompareResult.LocalWins)
@@ -180,8 +227,8 @@ public static class CloudSyncCoordinator
                     // Cloud wins on equal progress or non-progress files to preserve PC as primary.
                     PatchHelper.Log($"[Cloud] Sync: contents differ for {path}, cloud wins");
                     BackupProgressFile(local, path);
-                    await local.WriteFileAsync(path, cloudContent);
-                    local.SetLastModifiedTime(path, cloudTime);
+                    if (!await WriteLocalAsync(local, cloud, path, cloudContent))
+                        return;
                     fingerprints?.Record(path, cloudSize, cloudTime, cloudContent);
                 }
             }
@@ -193,6 +240,7 @@ public static class CloudSyncCoordinator
             {
                 await PushFileAsync(local, cloud, path);
             }
+
         }
         catch (Exception ex)
         {
@@ -203,123 +251,174 @@ public static class CloudSyncCoordinator
         }
     }
 
-    public static async Task ManualPushAllAsync(string accountName, string refreshToken)
+    // Uploads runs finished without a connection. From v0.115 on, the game's own
+    // sync no longer asks about history files that exist only on this device.
+    public static async Task PushLocalOnlyHistoryAsync(
+        ISaveStore local,
+        ICloudSaveStore cloud,
+        string progressPath
+    )
     {
-        var localStore = new GodotFileIo(UserDataPathProvider.GetAccountScopedBasePath(null));
-        var cloudStore =
-            SteamKit2CloudSaveStore.Instance
-            ?? new SteamKit2CloudSaveStore(accountName, refreshToken);
-
-        var paths = GetSaveFilePaths(localStore);
-        PatchHelper.Log($"[Cloud] Push: starting ({paths.Count} files)");
-
-        int backedUp = 0;
-        foreach (var path in paths)
+        if (cloud is SteamKit2CloudSaveStore { IsLoaded: false })
+            return;
+        try
         {
-            try
-            {
-                if (!IsImportantSave(path) || !cloudStore.FileExists(path))
-                    continue;
-
-                PatchHelper.Log($"[Cloud] Push: backing up cloud {path}");
-                var content = await cloudStore.ReadFileAsync(path);
-                BackupSaveContent(path, content, "cloud-pre-push");
-                backedUp++;
-            }
-            catch (Exception ex)
-            {
-                PatchHelper.Log($"[Cloud] Push: backup failed for cloud {path}: {ex.Message}");
-            }
+            var paths = new List<string>();
+            AddHistoryFiles(
+                paths,
+                local.GetFilesInDirectory,
+                local.DirectoryExists,
+                progressPath.Replace("/progress.save", "/history")
+            );
+            foreach (var path in paths.Where(p => !cloud.FileExists(p)))
+                await PushFileAsync(local, cloud, path);
         }
-        if (backedUp > 0)
-            PatchHelper.Log($"[Cloud] Push: backed up {backedUp} cloud files");
-
-        cloudStore.BeginSaveBatch();
-        int count = 0;
-        foreach (var path in paths)
+        catch (Exception ex)
         {
-            try
-            {
-                if (!localStore.FileExists(path))
-                    continue;
-
-                string content = localStore.ReadFile(path);
-                PatchHelper.Log($"[Cloud] Push: queuing {path} ({content.Length} bytes)");
-                cloudStore.WriteFile(path, content);
-                count++;
-            }
-            catch (Exception ex)
-            {
-                PatchHelper.Log($"[Cloud] Push: failed for {path}: {ex.Message}");
-            }
+            PatchHelper.Log($"[Cloud] Could not upload offline runs: {ex.Message}");
         }
-        cloudStore.EndSaveBatch();
-
-        PatchHelper.Log($"[Cloud] Push complete: {count} files batched for upload");
     }
 
-    public static async Task ManualPullAllAsync(string accountName, string refreshToken)
+    // Overwrites the cloud with the local saves. Returns true once Steam has
+    // everything; unchanged files are not sent.
+    public static async Task<bool> ManualPushAllAsync(
+        ISaveStore local,
+        SteamKit2CloudSaveStore cloud
+    )
     {
-        var localStore = new GodotFileIo(UserDataPathProvider.GetAccountScopedBasePath(null));
-        var cloudStore =
-            SteamKit2CloudSaveStore.Instance
-            ?? new SteamKit2CloudSaveStore(accountName, refreshToken);
+        await cloud.RefreshAsync();
+        var paths = GetSaveFilePaths(local).Where(local.FileExists).ToList();
 
-        var paths = GetSaveFilePaths(cloudStore);
-        PatchHelper.Log($"[Cloud] Pull: starting ({paths.Count} files)");
-
-        int backedUp = 0;
-        foreach (var path in paths)
-        {
-            try
+        int queued = 0;
+        int failed = 0;
+        var offline = false;
+        await ForEachAsync(
+            paths,
+            async path =>
             {
-                if (!localStore.FileExists(path))
-                    continue;
-
-                BackupSaveContent(path, localStore.ReadFile(path), "local-pre-pull");
-                backedUp++;
-            }
-            catch (Exception ex)
-            {
-                PatchHelper.Log($"[Cloud] Pull: backup failed for local {path}: {ex.Message}");
-            }
-        }
-        if (backedUp > 0)
-            PatchHelper.Log($"[Cloud] Pull: backed up {backedUp} local files");
-
-        int downloaded = 0;
-        int skipped = 0;
-        foreach (var path in paths)
-        {
-            try
-            {
-                if (!cloudStore.FileExists(path))
+                if (Volatile.Read(ref offline))
                 {
-                    skipped++;
-                    continue;
+                    Interlocked.Increment(ref failed);
+                    return;
                 }
-                PatchHelper.Log($"[Cloud] Pull: downloading {path}");
-                var pullTime = cloudStore.GetLastModifiedTime(path);
-                string content = await cloudStore.ReadFileAsync(path);
-                if (!IsUsableCloudContent(content))
+                try
                 {
-                    PatchHelper.Log($"[Cloud] Pull: cloud {path} is empty or corrupt, keeping local");
-                    skipped++;
-                    continue;
-                }
-                await localStore.WriteFileAsync(path, content);
-                localStore.SetLastModifiedTime(path, pullTime);
-                PatchHelper.Log($"[Cloud] Pull: wrote {path} ({content.Length} bytes)");
-                downloaded++;
-            }
-            catch (Exception ex)
-            {
-                PatchHelper.Log($"[Cloud] Pull: failed for {path}: {ex.Message}");
-            }
-        }
+                    var content = local.ReadFile(path);
+                    if (!IsUsableContent(content))
+                    {
+                        PatchHelper.Log($"[Cloud] Push: local {path} is empty or corrupt, skipping");
+                        return;
+                    }
+                    if (cloud.GetSha(path) == CloudFileCache.ShaOf(Encoding.UTF8.GetBytes(content)))
+                        return;
 
-        PatchHelper.Log($"[Cloud] Pull complete: {downloaded} downloaded, {skipped} not in cloud");
+                    if (LocalBackupEnabled && IsImportantSave(path) && cloud.FileExists(path))
+                        await BackupCloudAsync(cloud, path);
+
+                    cloud.WriteFile(path, content);
+                    Interlocked.Increment(ref queued);
+                }
+                catch (Exception ex)
+                {
+                    Interlocked.Increment(ref failed);
+                    if (ex is SteamUnavailableException)
+                        Volatile.Write(ref offline, true);
+                    PatchHelper.Log($"[Cloud] Push: failed for {path}: {ex.Message}");
+                }
+            }
+        );
+
+        PatchHelper.Log(
+            $"[Cloud] Push: {queued} to upload, {paths.Count - queued - failed} already up to date"
+        );
+        var sent = await cloud.DrainAsync(ManualPushTimeoutMs);
+        PatchHelper.Log(
+            sent
+                ? "[Cloud] Push: Steam has everything"
+                : $"[Cloud] Push: {cloud.WaitingUploads} files not sent yet, will try again"
+        );
+        return sent && failed == 0;
     }
+
+    // Overwrites the local saves with the cloud's. Returns true if every cloud
+    // file was read.
+    public static async Task<bool> ManualPullAllAsync(
+        ISaveStore local,
+        SteamKit2CloudSaveStore cloud
+    )
+    {
+        await cloud.RefreshAsync(discardWaiting: true);
+        var paths = GetSaveFilePaths(cloud).Where(cloud.FileExists).ToList();
+
+        int written = 0;
+        int failed = 0;
+        var offline = false;
+        await ForEachAsync(
+            paths,
+            async path =>
+            {
+                if (Volatile.Read(ref offline))
+                {
+                    Interlocked.Increment(ref failed);
+                    return;
+                }
+                try
+                {
+                    var content = await cloud.ReadFileAsync(path);
+                    if (!IsUsableContent(content))
+                    {
+                        PatchHelper.Log(
+                            $"[Cloud] Pull: cloud {path} is empty or corrupt, keeping local"
+                        );
+                        return;
+                    }
+
+                    if (local.FileExists(path))
+                    {
+                        var current = local.ReadFile(path);
+                        if (current == content)
+                            return;
+                        BackupSaveContent(path, current, "local-pre-pull");
+                    }
+                    await local.WriteFileAsync(path, content);
+                    local.SetLastModifiedTime(path, cloud.GetLastModifiedTime(path));
+                    Interlocked.Increment(ref written);
+                }
+                catch (Exception ex)
+                {
+                    Interlocked.Increment(ref failed);
+                    if (ex is SteamUnavailableException)
+                        Volatile.Write(ref offline, true);
+                    PatchHelper.Log($"[Cloud] Pull: failed for {path}: {ex.Message}");
+                }
+            }
+        );
+
+        PatchHelper.Log(
+            $"[Cloud] Pull: {written} updated, {paths.Count - written - failed} already up to date, {failed} failed"
+        );
+        return failed == 0;
+    }
+
+    private static async Task BackupCloudAsync(SteamKit2CloudSaveStore cloud, string path)
+    {
+        try
+        {
+            BackupSaveContent(path, await cloud.ReadFileAsync(path), "cloud-pre-push");
+        }
+        catch (InvalidDataException ex)
+        {
+            // Damaged in the cloud: replacing it is what the player asked for.
+            PatchHelper.Log($"[Cloud] Push: no backup of the cloud copy: {ex.Message}");
+        }
+    }
+
+    private static Task ForEachAsync(IEnumerable<string> paths, Func<string, Task> action) =>
+        Parallel.ForEachAsync(
+            paths,
+            new ParallelOptions { MaxDegreeOfParallelism = ParallelFiles },
+            async (path, _) => await action(path)
+        );
 
     public static List<string> GetSaveFilePaths(ISaveStore store)
     {
@@ -342,25 +441,22 @@ public static class CloudSyncCoordinator
         Func<string, bool> dirExists
     )
     {
-        var wasModded = UserDataPathProvider.IsRunningModded;
-        try
+        foreach (bool modded in new[] { false, true })
         {
-            foreach (bool modded in new[] { false, true })
+            paths.Add(ProfileSaveManager.GetProfileSavePath(modded));
+            for (int i = 1; i <= 3; i++)
             {
-                UserDataPathProvider.IsRunningModded = modded;
-                for (int i = 1; i <= 3; i++)
-                {
-                    paths.Add(ProgressSaveManager.GetProgressPathForProfile(i));
-                    paths.Add(RunSaveManager.GetRunSavePath(i, "current_run.save"));
-                    paths.Add(RunSaveManager.GetRunSavePath(i, "current_run_mp.save"));
-                    paths.Add(PrefsSaveManager.GetPrefsPath(i));
-                    AddHistoryFiles(paths, getFiles, dirExists, i);
-                }
+                paths.Add(ProgressSaveManager.GetProgressPathForProfile(i, modded));
+                paths.Add(RunSaveManager.GetRunSavePath(i, "current_run.save", modded));
+                paths.Add(RunSaveManager.GetRunSavePath(i, "current_run_mp.save", modded));
+                paths.Add(PrefsSaveManager.GetPrefsPath(i, modded));
+                AddHistoryFiles(
+                    paths,
+                    getFiles,
+                    dirExists,
+                    RunHistorySaveManager.GetHistoryPath(i, modded)
+                );
             }
-        }
-        finally
-        {
-            UserDataPathProvider.IsRunningModded = wasModded;
         }
     }
 
@@ -368,10 +464,9 @@ public static class CloudSyncCoordinator
         List<string> paths,
         Func<string, string[]> getFiles,
         Func<string, bool> dirExists,
-        int profileId
+        string historyDir
     )
     {
-        var historyDir = RunHistorySaveManager.GetHistoryPath(profileId);
         if (!dirExists(historyDir))
             return;
 
@@ -392,10 +487,37 @@ public static class CloudSyncCoordinator
         return content[0] != '{' && content[0] != '[';
     }
 
-    // Every synced file is JSON, so an empty or non-JSON cloud copy is damaged
-    // and must not replace a local save.
-    private static bool IsUsableCloudContent(string content) =>
-        !string.IsNullOrWhiteSpace(content) && !IsCorrupt(content);
+    // Every synced file is JSON, so a copy that is empty or cut off is damaged
+    // and must not replace another one.
+    public static bool IsUsableContent(string content)
+    {
+        if (string.IsNullOrWhiteSpace(content) || IsCorrupt(content))
+            return false;
+        try
+        {
+            using var _ = JsonDocument.Parse(content);
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    // The game calls a finished run by its start time in the history. If the
+    // cloud still has such a run as the current one, the local run is newer, no
+    // matter how far each of them got.
+    private static bool IsFinishedRun(ISaveStore local, string path, string content)
+    {
+        if (!path.Contains("/current_run"))
+            return false;
+        using var run = JsonDocument.Parse(content);
+        return run.RootElement.ValueKind == JsonValueKind.Object
+            && run.RootElement.TryGetProperty("start_time", out var start)
+            && local.FileExists(
+                $"{path[..path.LastIndexOf('/')]}/history/{start.GetRawText().Trim('"')}.run"
+            );
+    }
 
     // History files are immutable past runs and don't need backup.
     private static bool IsImportantSave(string path)
@@ -413,7 +535,7 @@ public static class CloudSyncCoordinator
             if (string.IsNullOrEmpty(content))
                 return;
 
-            if (!LocalBackupEnabled || !AppPaths.HasStoragePermission())
+            if (!LocalBackupEnabled || !_canWriteBackups)
                 return;
 
             var canonPath = path.Replace("user://", "").Replace("\\", "/");
@@ -465,7 +587,7 @@ public static class CloudSyncCoordinator
             if (!canonPath.Contains("progress") || !canonPath.EndsWith(".save"))
                 return;
 
-            if (!LocalBackupEnabled || !AppPaths.HasStoragePermission())
+            if (!LocalBackupEnabled || !_canWriteBackups)
                 return;
 
             var parts = canonPath.Split('/');

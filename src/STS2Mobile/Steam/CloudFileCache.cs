@@ -1,228 +1,174 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using SteamKit2.Internal;
+using System.Linq;
+using System.Security.Cryptography;
 
 namespace STS2Mobile.Steam;
 
-// In-memory cache of cloud file metadata (size, timestamp, persistence flag).
-// Loaded lazily from Steam on first access with exponential backoff on failure.
+// What the cloud holds, in memory. Two views are kept: the files as the game
+// should see them (its own writes count at once), and the version Steam is known
+// to have, which only moves when a transfer has finished.
 public class CloudFileCache
 {
-    private const uint AppId = 2868840;
-    private const int MaxRetries = 5;
+    private sealed record Entry(CloudFile File, bool Persisted);
 
-    private readonly SteamConnection _connection;
-    private readonly ConcurrentDictionary<string, CloudFileInfo> _files = new();
-    private volatile bool _loaded;
-    private int _retries;
-    private DateTimeOffset _nextRetryTime = DateTimeOffset.MinValue;
-    private readonly object _loadLock = new();
-
-    public CloudFileCache(SteamConnection connection)
+    private sealed class Content
     {
-        _connection = connection;
+        public readonly ConcurrentDictionary<string, Entry> Files = new();
+        public readonly ConcurrentDictionary<string, string> OnServer = new();
     }
 
-    public static string CanonicalizePath(string path)
-    {
-        return path.Replace("user://", "").Replace("\\", "/");
-    }
+    // Replaced as a whole by Load, so no reader ever sees a half-filled list.
+    private volatile Content _content = new();
+    private readonly object _writeLock = new();
 
-    // False when the file list could not be fetched; every other answer from
-    // this cache is then meaningless.
-    public bool IsLoaded
+    // Counts finished transfers, to tell which ones a list can't know about.
+    private long _revision;
+    private readonly Dictionary<string, long> _changedAt = new();
+
+    // Take this before requesting a list from Steam.
+    public long Revision
     {
         get
         {
-            EnsureLoaded();
-            return _loaded;
+            lock (_writeLock)
+                return _revision;
         }
     }
 
-    public bool FileExists(string path)
+    // False until a full file list has arrived; until then nothing here means
+    // anything, because every cloud file looks missing.
+    public bool IsLoaded { get; private set; }
+
+    public static string CanonicalizePath(string path) =>
+        path.Replace("user://", "").Replace("\\", "/");
+
+    public static string ShaOf(byte[] content) => Convert.ToHexString(SHA1.HashData(content));
+
+    // Replaces everything by a list requested at the given revision. Files whose
+    // transfer finished later keep their known version.
+    public void Load(IEnumerable<CloudFile> list, long revision)
     {
-        EnsureLoaded();
-        return _files.ContainsKey(CanonicalizePath(path));
+        lock (_writeLock)
+        {
+            var old = _content;
+            var content = new Content();
+            foreach (var file in list)
+            {
+                var path = CanonicalizePath(file.Path);
+                content.Files[path] = new Entry(file with { Path = path }, Persisted: true);
+                content.OnServer[path] = file.Version;
+            }
+            foreach (var path in ChangedSince(revision))
+            {
+                Copy(old.Files, content.Files, path);
+                Copy(old.OnServer, content.OnServer, path);
+            }
+            _content = content;
+            IsLoaded = true;
+        }
     }
 
-    public DateTimeOffset GetLastModifiedTime(string path)
+    // Updates only what Steam is known to have, not what the game sees.
+    public void LoadServerVersions(List<CloudFile> list, long revision)
     {
-        EnsureLoaded();
-        return _files.TryGetValue(CanonicalizePath(path), out var info)
-            ? info.Timestamp
-            : DateTimeOffset.MinValue;
+        lock (_writeLock)
+        {
+            var known = _content.OnServer;
+            var listed = new Dictionary<string, string>();
+            foreach (var file in list)
+                listed[CanonicalizePath(file.Path)] = file.Version;
+            foreach (var path in ChangedSince(revision))
+                Copy(known, listed, path);
+            foreach (var path in known.Keys.Where(p => !listed.ContainsKey(p)))
+                known.TryRemove(path, out _);
+            foreach (var (path, version) in listed)
+                known[path] = version;
+        }
     }
 
-    public int GetFileSize(string path)
+    // Makes the game see another device's version instead of ours.
+    public void ShowServerFile(string path, List<CloudFile> list)
     {
-        EnsureLoaded();
-        return _files.TryGetValue(CanonicalizePath(path), out var info) ? info.Size : 0;
+        var file = list.Find(f => CanonicalizePath(f.Path) == path);
+        if (file == null)
+            Remove(path);
+        else
+            Set(file with { Path = path });
     }
 
-    public bool HasCloudFiles()
+    private List<string> ChangedSince(long revision) =>
+        _changedAt.Where(c => c.Value > revision).Select(c => c.Key).ToList();
+
+    private static void Copy<T>(IDictionary<string, T> from, IDictionary<string, T> to, string path)
     {
-        EnsureLoaded();
-        if (!_loaded)
-            return true; // Assume cloud has files to prevent destructive sync
-        return _files.Count > 0;
+        if (from.TryGetValue(path, out var value))
+            to[path] = value;
+        else
+            to.Remove(path);
     }
 
-    public void ForgetFile(string path)
-    {
-        if (_files.TryGetValue(CanonicalizePath(path), out var info))
-            info.Persisted = false;
-    }
+    public CloudFile Get(string path) =>
+        _content.Files.TryGetValue(CanonicalizePath(path), out var entry) ? entry.File : null;
 
-    public bool IsFilePersisted(string path)
-    {
-        return _files.TryGetValue(CanonicalizePath(path), out var info) && info.Persisted;
-    }
+    public List<CloudFile> All() => _content.Files.Values.Select(e => e.File).ToList();
 
-    public void Set(string path, int size, DateTimeOffset timestamp)
+    public void Set(CloudFile file)
     {
-        _files[CanonicalizePath(path)] = new CloudFileInfo { Size = size, Timestamp = timestamp };
+        lock (_writeLock)
+            _content.Files[file.Path] = new Entry(file, Persisted: true);
     }
 
     public void Remove(string path)
     {
-        _files.TryRemove(CanonicalizePath(path), out _);
+        lock (_writeLock)
+            _content.Files.TryRemove(CanonicalizePath(path), out _);
     }
 
-    public string[] GetFilesInDirectory(string directoryPath)
+    // Null when Steam does not have the file, "" when we can't tell which
+    // version it has.
+    public string ServerVersion(string path) => _content.OnServer.GetValueOrDefault(path);
+
+    public void SetServerVersion(string path, string version)
     {
-        directoryPath = CanonicalizePath(directoryPath);
-        EnsureLoaded();
-
-        var prefix = directoryPath.Length > 0 ? directoryPath + "/" : "";
-        var result = new List<string>();
-
-        foreach (var key in _files.Keys)
+        lock (_writeLock)
         {
-            if (key.StartsWith(prefix) && key.Length > prefix.Length)
-            {
-                var remainder = key.Substring(prefix.Length);
-                if (!remainder.Contains('/') && !remainder.Contains('\\'))
-                    result.Add(remainder);
-            }
-        }
-
-        return result.ToArray();
-    }
-
-    public string[] GetDirectoriesInDirectory(string directoryPath)
-    {
-        directoryPath = CanonicalizePath(directoryPath);
-        EnsureLoaded();
-
-        var prefix = directoryPath.Length > 0 ? directoryPath + "/" : "";
-        var dirs = new HashSet<string>();
-
-        foreach (var key in _files.Keys)
-        {
-            if (key.StartsWith(prefix) && key.Length > prefix.Length)
-            {
-                var remainder = key.Substring(prefix.Length);
-                var slashIndex = remainder.IndexOf('/');
-                if (slashIndex >= 0)
-                    dirs.Add(remainder.Substring(0, slashIndex));
-            }
-        }
-
-        return [.. dirs];
-    }
-
-    public void Refresh()
-    {
-        _files.Clear();
-        _loaded = false;
-        _retries = 0;
-        _nextRetryTime = DateTimeOffset.MinValue;
-        EnsureLoaded();
-    }
-
-    private void EnsureLoaded()
-    {
-        if (_loaded)
-            return;
-        if (_retries >= MaxRetries)
-            return;
-        if (_retries > 0 && DateTimeOffset.UtcNow < _nextRetryTime)
-            return;
-
-        lock (_loadLock)
-        {
-            if (_loaded || _retries >= MaxRetries)
-                return;
-            if (_retries > 0 && DateTimeOffset.UtcNow < _nextRetryTime)
-                return;
-
-            try
-            {
-                LoadFileList();
-                _loaded = true;
-            }
-            catch (Exception ex)
-            {
-                _retries++;
-                var backoffSeconds = Math.Pow(2, _retries);
-                _nextRetryTime = DateTimeOffset.UtcNow.AddSeconds(backoffSeconds);
-                PatchHelper.Log(
-                    $"[Cloud] Failed to enumerate cloud files (attempt {_retries}/{MaxRetries}): {ex.Message}"
-                );
-
-                if (_retries >= MaxRetries)
-                    PatchHelper.Log(
-                        "[Cloud] Max retries reached for cloud file enumeration this session."
-                    );
-            }
+            _changedAt[path] = ++_revision;
+            if (version == null)
+                _content.OnServer.TryRemove(path, out _);
+            else
+                _content.OnServer[path] = version;
         }
     }
 
-    private void LoadFileList()
+    public void ForgetFile(string path)
     {
-        uint startIndex = 0;
-        const uint pageSize = 500;
-
-        while (true)
-        {
-            var result = _connection
-                .SendCloud<CCloud_EnumerateUserFiles_Request, CCloud_EnumerateUserFiles_Response>(
-                    "EnumerateUserFiles",
-                    new CCloud_EnumerateUserFiles_Request
-                    {
-                        appid = AppId,
-                        start_index = startIndex,
-                        count = pageSize,
-                    }
-                )
-                .GetAwaiter()
-                .GetResult();
-
-            if (result.files == null || result.files.Count == 0)
-                break;
-
-            foreach (var file in result.files)
-            {
-                _files[file.filename] = new CloudFileInfo
-                {
-                    Size = (int)file.file_size,
-                    Timestamp = DateTimeOffset.FromUnixTimeSeconds((long)file.timestamp),
-                };
-            }
-
-            startIndex += (uint)result.files.Count;
-            if (result.files.Count < pageSize)
-                break;
-        }
-
-        PatchHelper.Log($"[Cloud] Enumerated {_files.Count} cloud files");
+        path = CanonicalizePath(path);
+        lock (_writeLock)
+            if (_content.Files.TryGetValue(path, out var entry))
+                _content.Files[path] = entry with { Persisted = false };
     }
 
-    private class CloudFileInfo
+    public bool IsFilePersisted(string path) =>
+        _content.Files.TryGetValue(CanonicalizePath(path), out var entry) && entry.Persisted;
+
+    public string[] GetFilesInDirectory(string directoryPath) =>
+        Below(directoryPath).Where(rest => !rest.Contains('/')).ToArray();
+
+    public string[] GetDirectoriesInDirectory(string directoryPath) =>
+        Below(directoryPath)
+            .Where(rest => rest.Contains('/'))
+            .Select(rest => rest[..rest.IndexOf('/')])
+            .Distinct()
+            .ToArray();
+
+    private IEnumerable<string> Below(string directoryPath)
     {
-        public int Size;
-        public DateTimeOffset Timestamp;
-        public volatile bool Persisted = true;
+        var dir = CanonicalizePath(directoryPath);
+        var prefix = dir.Length > 0 ? dir + "/" : "";
+        return _content
+            .Files.Keys.Where(key => key.StartsWith(prefix) && key.Length > prefix.Length)
+            .Select(key => key[prefix.Length..]);
     }
 }

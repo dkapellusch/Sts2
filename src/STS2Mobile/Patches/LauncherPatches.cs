@@ -94,23 +94,21 @@ public static class LauncherPatches
     }
 
     private const long CloudStallMs = 60_000;
-    private static long _cloudWaitStart;
+    private static StallTimer _cloudStall;
 
     // Called once per frame during the wait. Gives up when downloads stall, so a
     // dropped connection can't hold startup on a black screen. The session then
     // leaves the cloud untouched; the next sync compares the two sides.
     public static bool KeepWaitingForCloud()
     {
-        var store = SteamKit2CloudSaveStore.Instance;
+        var store = CloudSession.Ready;
         if (store == null)
             return true;
-        var now = System.Environment.TickCount64;
-        if (_cloudWaitStart == 0)
-            _cloudWaitStart = now;
-        if (now - Math.Max(_cloudWaitStart, store.LastDownload) < CloudStallMs)
+        _cloudStall ??= new StallTimer();
+        if (_cloudStall.QuietMs(store.LastActivity) < CloudStallMs)
             return true;
         PatchHelper.Log("[Cloud] Downloads stalled, starting without cloud sync");
-        store.BlockAllUploads();
+        store.AbandonSync();
         return false;
     }
 
@@ -148,51 +146,26 @@ public static class LauncherPatches
 
     public static bool ConstructDefaultPrefix(ref SaveManager __result)
     {
-        PatchHelper.Log(
-            $"[Cloud] ConstructDefaultPrefix called. HasToken={SavedRefreshToken != null}, CloudSync={CloudSyncEnabled}"
-        );
-
-        if (_forceLocalSaves)
+        // Null until RunLauncherThenGame has prepared it, and for the whole
+        // session when sync is off or Steam can't be reached.
+        var cloudStore = CloudSession.Ready;
+        if (cloudStore == null)
         {
-            PatchHelper.Log("[Cloud] Cloud hooks unavailable — using local-only SaveManager");
-            return true;
-        }
-
-        if (!CloudSyncEnabled)
-        {
-            PatchHelper.Log("[Cloud] Cloud sync disabled by user — using local-only SaveManager");
-            return true;
-        }
-
-        if (SavedAccountName == null || SavedRefreshToken == null)
-        {
-            PatchHelper.Log("[Cloud] No saved credentials — using local-only SaveManager");
+            PatchHelper.Log("[Cloud] Using local-only SaveManager");
             return true;
         }
 
         try
         {
             var localStore = new GodotFileIo(UserDataPathProvider.GetAccountScopedBasePath(null));
-            var cloudStore = new SteamKit2CloudSaveStore(SavedAccountName, SavedRefreshToken);
-            if (!cloudStore.IsCacheLoaded)
-            {
-                // Every cloud file would look missing, so saves would be uploaded
-                // over newer ones without comparing them.
-                cloudStore.Dispose();
-                PatchHelper.Log("[Cloud] Cloud file list unavailable — local-only session");
-                return true;
-            }
-            var wrappedStore = new CloudSaveStore(localStore, cloudStore);
-
-            __result = new SaveManager(wrappedStore);
-            PatchHelper.Log("[Cloud] Created SaveManager with SteamKit2 cloud store");
+            // Settings are per device, so they go to the local store only.
+            __result = new SaveManager(new CloudSaveStore(localStore, cloudStore), localStore);
+            PatchHelper.Log("[Cloud] SaveManager constructed with Steam Cloud");
             return false;
         }
         catch (Exception ex)
         {
-            PatchHelper.Log(
-                $"[Cloud] Cloud store injection failed, falling back to local: {ex.Message}"
-            );
+            PatchHelper.Log($"[Cloud] ConstructDefault failed, falling back to local: {ex}");
             return true;
         }
     }
@@ -224,6 +197,11 @@ public static class LauncherPatches
         await launcher.WaitForLaunch();
         PatchHelper.Log("User launched game, proceeding to startup...");
 
+        // Before warmup there is nothing to sync for: the app restarts after it.
+        var warmupNeeded = ShaderWarmupScreen.NeedsWarmup() && ShaderWarmupScreen.TryBeginAttempt();
+        if (!warmupNeeded)
+            await PrepareCloudSaves(launcher);
+
         var instanceField = typeof(SaveManager).GetField(
             "_instance",
             BindingFlags.NonPublic | BindingFlags.Static
@@ -236,7 +214,7 @@ public static class LauncherPatches
 
         launcher.QueueFree();
 
-        if (ShaderWarmupScreen.NeedsWarmup() && ShaderWarmupScreen.TryBeginAttempt())
+        if (warmupNeeded)
         {
             var warmup = new ShaderWarmupScreen();
             gameNode.AddChild(warmup);
@@ -277,6 +255,38 @@ public static class LauncherPatches
                 typeof(NGame).GetField("_gameStartupComplete", instanceFlags)?.GetValue(game)
                 as TaskCompletionSource
             )?.TrySetResult();
+        }
+    }
+
+    // Finishes fetching the cloud saves while the launcher is still on screen.
+    // Afterwards the game's own sync finds everything on the device.
+    private static async Task PrepareCloudSaves(LauncherUI launcher)
+    {
+        try
+        {
+            if (
+                _forceLocalSaves
+                || !CloudSyncEnabled
+                || SavedAccountName == null
+                || SavedRefreshToken == null
+            )
+            {
+                CloudSession.Close();
+                PatchHelper.Log("[Cloud] Cloud sync is off or not available, using local saves");
+                return;
+            }
+
+            launcher.ShowBusy("Checking cloud saves...");
+            await CloudSession.PrepareAsync(
+                SavedAccountName,
+                SavedRefreshToken,
+                (done, total) => launcher.ShowBusy($"Fetching cloud saves... {done} / {total}")
+            );
+        }
+        catch (Exception ex)
+        {
+            CloudSession.Close();
+            PatchHelper.Log($"[Cloud] Preparing cloud saves failed, using local saves: {ex}");
         }
     }
 
