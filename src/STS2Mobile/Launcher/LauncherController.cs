@@ -15,6 +15,8 @@ public class LauncherController
     private readonly LauncherView _view;
     private readonly Action<Action> _runOnMainThread;
     private volatile bool _checkingForUpdates;
+    private bool _loginRejected;
+    private bool _downloading;
 
     public LauncherController(
         LauncherModel model,
@@ -55,6 +57,7 @@ public class LauncherController
         _model.DownloadCompleted += () =>
             _runOnMainThread(() =>
             {
+                _downloading = false;
                 _view.SetStatus("Download complete! Restart to play.");
                 _view.Download.Visible = false;
                 _view.Branch.SetDisabled(false);
@@ -70,6 +73,7 @@ public class LauncherController
         _model.DownloadFailed += msg =>
             _runOnMainThread(() =>
             {
+                _downloading = false;
                 _view.Branch.SetDisabled(false);
                 if (msg == null)
                 {
@@ -78,13 +82,16 @@ public class LauncherController
                 }
                 _view.SetStatus($"Download failed: {msg}");
                 _view.Download.Reset("RETRY DOWNLOAD");
+                _view.Actions.ShowLogOut();
             });
         _model.DownloadCancelled += () =>
             _runOnMainThread(() =>
             {
+                _downloading = false;
                 _view.Branch.SetDisabled(false);
                 _view.SetStatus("Download cancelled");
                 _view.Download.SetButtonDisabled(false);
+                _view.Actions.ShowLogOut();
             });
         _model.UpdateCheckCompleted += hasUpdate =>
             _runOnMainThread(() =>
@@ -98,13 +105,13 @@ public class LauncherController
                 }
                 else
                 {
-                    _view.Actions.SetUpdateButtonText("UP TO DATE");
+                    _view.Actions.SetUpdateButtonText("Up to Date");
                 }
             });
         _model.UpdateCheckFailed += msg =>
             _runOnMainThread(() =>
             {
-                _view.Actions.SetUpdateButtonText("CHECK FAILED");
+                _view.Actions.SetUpdateButtonText("Check Failed");
                 _view.Actions.SetUpdateButtonDisabled(false);
                 _view.AppendLog($"Update check failed: {msg}");
             });
@@ -144,6 +151,8 @@ public class LauncherController
         _view.Actions.CloudPushPressed += OnCloudPushPressed;
         _view.Actions.CloudPullPressed += OnCloudPullPressed;
         _view.Actions.CheckForUpdatesPressed += OnCheckForUpdatesPressed;
+        _view.Actions.LogOutPressed += OnLogOutPressed;
+        SteamConnection.LoginRejected += token => _runOnMainThread(() => OnLoginRejected(token));
 
         var localBackupPref = LauncherModel.LoadLocalBackupPref();
         _view.Actions.SetLocalBackupChecked(localBackupPref);
@@ -169,6 +178,7 @@ public class LauncherController
                     );
                     _view.Download.Visible = true;
                     _view.Download.Reset("DOWNLOAD GAME FILES");
+                    _view.Actions.ShowLogOut();
                     _view.Branch.ShowIfPopulated();
                     break;
                 }
@@ -185,9 +195,7 @@ public class LauncherController
                 break;
 
             case FastPathResult.ShowLogin:
-                _view.SetStatus("Enter your Steam credentials");
-                _view.Login.Visible = true;
-                _view.Login.SetDisabled(false);
+                ShowLogin("Enter your Steam credentials");
                 break;
         }
     }
@@ -257,9 +265,7 @@ public class LauncherController
                 break;
 
             case SessionState.WaitingForCredentials:
-                _view.SetStatus("Enter your Steam credentials");
-                _view.Login.Visible = true;
-                _view.Login.SetDisabled(false);
+                ShowLogin("Enter your Steam credentials");
                 break;
 
             case SessionState.Authenticating:
@@ -282,7 +288,11 @@ public class LauncherController
                 else
                 {
                     _view.Download.Visible = true;
-                    _view.Download.SetButtonDisabled(false);
+                    if (!_downloading)
+                    {
+                        _view.Download.SetButtonDisabled(false);
+                        _view.Actions.ShowLogOut();
+                    }
                 }
                 _view.Branch.ShowIfPopulated();
                 RefreshBranchesAsync();
@@ -290,25 +300,73 @@ public class LauncherController
 
             case SessionState.Failed:
                 _model.ConnectionResolved = true;
-                _view.SetStatus($"Error: {_model.FailReason}");
-                _view.Login.Visible = true;
-                _view.Login.SetDisabled(false);
+                ShowLogin(
+                    _loginRejected
+                        ? "Enter your Steam credentials"
+                        : $"Error: {_model.FailReason}"
+                );
                 break;
 
             case SessionState.Disconnected:
-                _view.SetStatus("Enter your Steam credentials");
-                _view.Login.Visible = true;
-                _view.Login.SetDisabled(false);
+                ShowLogin("Enter your Steam credentials");
                 break;
         }
 
         RefreshOfflineVisibility();
     }
 
+    private void ShowLogin(string status)
+    {
+        _view.SetStatus(status);
+        _view.Login.Visible = true;
+        _view.Login.SetUsername(_model.AccountName);
+        _view.Login.SetDisabled(false);
+        if (_model.CanPlay)
+            _view.Actions.ShowLaunch(_model.LaunchText, showCloudSync: false, showUpdate: false);
+    }
+
+    private void OnLoginRejected(string token)
+    {
+        if (
+            token != LauncherPatches.SavedRefreshToken
+            || _model.SessionState == SessionState.Authenticating
+        )
+            return;
+        _loginRejected = true;
+        _checkingForUpdates = false; // or the login's own updates would be ignored
+        _view.HideAllSections();
+        ShowLogin("Enter your Steam credentials");
+    }
+
+    private void OnLogOutPressed() => ShowConfirmation($"Log out {_model.AccountName}?", LogOut);
+
+    // Restarts, because requests that are still running belong to the old login.
+    private async void LogOut()
+    {
+        _view.HideAllSections();
+        _model.LogOut();
+        try
+        {
+            await CloseCloud();
+        }
+        catch (Exception ex)
+        {
+            PatchHelper.Log($"[Cloud] Closing failed: {ex.Message}");
+        }
+        LauncherModel.Restart();
+    }
+
+    private Task CloseCloud() => _model.InGameMode ? CloseCloudSession() : Task.CompletedTask;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Task CloseCloudSession() => CloudSession.Close();
+
     private async void OnLoginPressed(string username, string password)
     {
         _view.Login.SetDisabled(true);
         _view.Login.ClearPassword();
+        _loginRejected = false;
+        _ = CloseCloud();
         await _model.LoginAsync(username, password);
     }
 
@@ -321,6 +379,8 @@ public class LauncherController
     private async void OnDownloadPressed()
     {
         _view.Branch.SetDisabled(true);
+        _downloading = true;
+        _view.Actions.HideAll();
         _view.Download.ShowProgress("Connecting to Steam...");
         await _model.StartDownloadAsync();
     }
@@ -399,12 +459,16 @@ public class LauncherController
         _checkingForUpdates = true;
         _view.Actions.SetUpdateButtonDisabled(true);
         _view.Actions.SetUpdateButtonText("Checking...");
+        _view.Actions.SetChecking(true);
 
         // Check for launcher (APK) updates from GitHub in parallel with game file updates.
         var appUpdateTask = CheckAppUpdateAsync();
         await _model.CheckForUpdatesAsync();
         await appUpdateTask;
 
+        _view.Actions.SetChecking(false);
+        if (_loginRejected || !_checkingForUpdates)
+            return;
         _checkingForUpdates = false;
 
         // Now that we're online, (re)populate the branch dropdown.

@@ -81,6 +81,10 @@ public class SteamConnection : IDisposable
     private volatile bool _disposed;
     private volatile ConnectionState _state = ConnectionState.Idle;
 
+    // Steam no longer accepts this refresh token; the player has to log in again.
+    // Raised on a background thread.
+    public static event Action<string> LoginRejected;
+
     public ConnectionState State => _state;
     public ulong AppAccessToken { get; set; }
 
@@ -162,17 +166,20 @@ public class SteamConnection : IDisposable
 
         _callbackManager.Subscribe<SteamUser.LoggedOnCallback>(cb =>
         {
+            var rejected = cb.Result
+                is EResult.InvalidPassword
+                    or EResult.AccessDenied
+                    or EResult.Expired
+                    or EResult.Revoked
+                    or EResult.AccountDisabled;
             if (cb.Result != EResult.OK)
                 _connectError = new SteamUnavailableException($"Login failed: {cb.Result}")
                 {
-                    LoginRejected = cb.Result
-                        is EResult.InvalidPassword
-                            or EResult.AccessDenied
-                            or EResult.Expired
-                            or EResult.Revoked
-                            or EResult.AccountDisabled,
+                    LoginRejected = rejected,
                 };
             _connectedGate.Set();
+            if (rejected)
+                LoginRejected?.Invoke(_refreshToken);
         });
     }
 

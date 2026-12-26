@@ -7,7 +7,7 @@ An Android launcher for Slay the Spire 2, built on a custom Godot 4.5.1 engine w
 ## Features
 
 - **Steam authentication**  
-  Login via SteamKit2 with Steam Guard 2FA support.
+  Login via SteamKit2 with Steam Guard 2FA support. Each Steam account keeps its own saves on the device.
 - **Game file download**  
   Depot download directly from Steam, with update checking.
 - **Cloud saves**  

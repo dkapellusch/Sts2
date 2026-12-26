@@ -17,6 +17,8 @@ public class LauncherModel : IDisposable
 {
     private readonly string _dataDir;
     private readonly SteamCredentialStore _credentialStore;
+    private readonly AccountSaves _accountSaves;
+    private bool _savesMissing;
 
     private SteamConnection _connection;
     private SteamAuth _auth;
@@ -80,6 +82,11 @@ public class LauncherModel : IDisposable
     {
         _dataDir = dataDir;
         _credentialStore = new SteamCredentialStore(dataDir);
+        // user://default/1 is where the game saves when Steam is not running.
+        _accountSaves = new AccountSaves(
+            dataDir,
+            Path.Combine(OS.GetUserDataDir(), "default", "1")
+        );
         _selectedBranch = LoadBranchPref();
         _betaPassword = LoadBranchPasswordPref();
     }
@@ -100,8 +107,17 @@ public class LauncherModel : IDisposable
 
         if (_credentialStore.HasCredentials)
         {
-            LauncherPatches.SavedAccountName = _credentialStore.AccountName;
-            LauncherPatches.SavedRefreshToken = _credentialStore.RefreshToken;
+            try
+            {
+                _accountSaves.SwitchTo(_credentialStore.AccountName);
+                LauncherPatches.SavedAccountName = _credentialStore.AccountName;
+                LauncherPatches.SavedRefreshToken = _credentialStore.RefreshToken;
+            }
+            catch (Exception ex)
+            {
+                // Without a login there is no sync, so nothing can get mixed up.
+                PatchHelper.Log($"[Cloud] Not syncing, whose saves these are is unclear: {ex}");
+            }
         }
 
         var verifier = CreateOwnershipVerifier();
@@ -149,6 +165,12 @@ public class LauncherModel : IDisposable
     {
         SetState(SessionState.Authenticating);
 
+        // It uses the old login.
+        var oldConnection = _connection;
+        _connection = null;
+        if (oldConnection != null)
+            _ = Task.Run(oldConnection.Dispose);
+
         try
         {
             _auth = new SteamAuth();
@@ -174,6 +196,7 @@ public class LauncherModel : IDisposable
                 _credentialStore.GuardData
             );
 
+            SwitchSaves(result.AccountName);
             _credentialStore.Save(result.AccountName, result.RefreshToken, result.GuardData);
             LauncherPatches.SavedAccountName = result.AccountName;
             LauncherPatches.SavedRefreshToken = result.RefreshToken;
@@ -192,6 +215,40 @@ public class LauncherModel : IDisposable
             _auth = null;
         }
     }
+
+    // If the switch fails, the account that is still logged in gets its saves back.
+    private void SwitchSaves(string account)
+    {
+        try
+        {
+            _accountSaves.SwitchTo(account);
+            _savesMissing = false;
+        }
+        catch
+        {
+            if (_credentialStore.AccountName != null)
+            {
+                _savesMissing = true;
+                _accountSaves.SwitchTo(_credentialStore.AccountName);
+                _savesMissing = false;
+            }
+            throw;
+        }
+    }
+
+    // Someone who has logged in before can play without a connection.
+    public bool CanPlay => !_savesMissing && HasOwnershipMarker() && GameFilesReady();
+
+    // Forgets the login. Saves and game files stay. Call Restart afterwards.
+    public void LogOut()
+    {
+        PatchHelper.Log("[Launcher] Logging out");
+        LauncherPatches.SavedAccountName = null;
+        LauncherPatches.SavedRefreshToken = null;
+        _credentialStore.Clear();
+    }
+
+    public static void Restart() => GetGodotApp()?.Call("restartApp");
 
     public void SubmitCode(string code) => _codeTcs?.TrySetResult(code);
 
@@ -344,18 +401,12 @@ public class LauncherModel : IDisposable
 
     public void Launch()
     {
-        if (_credentialStore.HasCredentials)
-        {
-            LauncherPatches.SavedAccountName = _credentialStore.AccountName;
-            LauncherPatches.SavedRefreshToken = _credentialStore.RefreshToken;
-        }
-
         if (_launchTcs != null && !_restartRequired)
             _launchTcs.TrySetResult(true);
         else
         {
             PatchHelper.Log("[Launcher] Restarting app to load game files");
-            GetGodotApp()?.Call("restartApp");
+            Restart();
         }
     }
 

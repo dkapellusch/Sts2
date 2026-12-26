@@ -35,6 +35,12 @@ public class LoginSection : VBoxContainer
         _loginButton.Disabled = disabled;
     }
 
+    public void SetUsername(string username)
+    {
+        if (UsernameField.Text == "")
+            UsernameField.Text = username ?? "";
+    }
+
     public void ClearPassword()
     {
         _passwordField.Text = "";

@@ -49,6 +49,8 @@ public static class CloudSession
         Func<ISaveStore, SteamKit2CloudSaveStore, Task<bool>> transfer
     )
     {
+        if (account == null || token == null)
+            throw new InvalidOperationException("Not logged in");
         CloudSyncCoordinator.CheckBackupPermission();
         var store = Open(account, token);
         var local = OpenLocal();
@@ -75,13 +77,13 @@ public static class CloudSession
         return _store;
     }
 
-    public static void Close()
+    // The task ends when a running upload is finished and Steam has hung up.
+    public static Task Close()
     {
         var store = _store;
         _store = null;
         Ready = null;
-        if (store != null)
-            Task.Run(store.Dispose);
+        return store == null ? Task.CompletedTask : Task.Run(store.Dispose);
     }
 
     // Finishes what Start began and makes the store available to the game.

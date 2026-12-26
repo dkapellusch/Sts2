@@ -13,6 +13,7 @@ public class ActionSection : VBoxContainer
     public event Action CloudPushPressed;
     public event Action CloudPullPressed;
     public event Action CheckForUpdatesPressed;
+    public event Action LogOutPressed;
 
     private readonly Button _launchButton;
     private readonly Button _retryButton;
@@ -21,6 +22,9 @@ public class ActionSection : VBoxContainer
     private readonly Button _pushButton;
     private readonly Button _pullButton;
     private readonly Button _updateButton;
+    private readonly Button _logOutButton;
+    private bool _transferring;
+    private bool _checking;
     private readonly StyleBoxFlat _offStyle;
     private readonly StyleBoxFlat _onStyle;
 
@@ -76,10 +80,22 @@ public class ActionSection : VBoxContainer
 
         AddChild(pushPullRow);
 
-        _updateButton = new StyledButton("CHECK FOR UPDATES", scale, fontSize: 16, height: 48);
-        _updateButton.Visible = false;
+        var updateRow = new HBoxContainer();
+        updateRow.Visible = false;
+        updateRow.AddThemeConstantOverride("separation", (int)(6 * scale));
+
+        _updateButton = new StyledButton("Check for Updates", scale, fontSize: 14, height: 44);
+        _updateButton.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+        _updateButton.SizeFlagsStretchRatio = 1.8f;
         _updateButton.Pressed += () => CheckForUpdatesPressed?.Invoke();
-        AddChild(_updateButton);
+        updateRow.AddChild(_updateButton);
+
+        _logOutButton = new StyledButton("Log Out", scale, fontSize: 14, height: 44);
+        _logOutButton.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+        _logOutButton.Pressed += () => LogOutPressed?.Invoke();
+        updateRow.AddChild(_logOutButton);
+
+        AddChild(updateRow);
 
         _launchButton = new StyledButton("LAUNCH", scale, fontSize: 16, height: 48);
         _launchButton.Visible = false;
@@ -119,9 +135,9 @@ public class ActionSection : VBoxContainer
         _localBackupToggle.Visible = showCloudSync;
         _cloudSyncToggle.Visible = showCloudSync;
         PushPullRow.Visible = showCloudSync;
-        _updateButton.Visible = showUpdate;
+        ShowUpdateRow(showUpdate, showLogOut: showCloudSync);
         _updateButton.Disabled = false;
-        _updateButton.Text = "CHECK FOR UPDATES";
+        _updateButton.Text = "Check for Updates";
         _retryButton.Visible = false;
     }
 
@@ -132,7 +148,22 @@ public class ActionSection : VBoxContainer
         _localBackupToggle.Visible = false;
         _cloudSyncToggle.Visible = false;
         PushPullRow.Visible = false;
-        _updateButton.Visible = false;
+        ShowUpdateRow(false, false);
+    }
+
+    public void ShowLogOut() => ShowUpdateRow(showUpdate: false, showLogOut: true);
+
+    private void ShowUpdateRow(bool showUpdate, bool showLogOut)
+    {
+        _updateButton.Visible = showUpdate;
+        _logOutButton.Visible = showLogOut;
+        ((HBoxContainer)_updateButton.GetParent()).Visible = showUpdate || showLogOut;
+    }
+
+    public void SetChecking(bool checking)
+    {
+        _checking = checking;
+        _logOutButton.Disabled = _transferring || _checking;
     }
 
     public void HideAll()
@@ -142,11 +173,13 @@ public class ActionSection : VBoxContainer
         _localBackupToggle.Visible = false;
         _cloudSyncToggle.Visible = false;
         PushPullRow.Visible = false;
-        _updateButton.Visible = false;
+        ShowUpdateRow(false, false);
     }
 
     public void SetTransferring(bool transferring)
     {
+        _transferring = transferring;
+        _logOutButton.Disabled = _transferring || _checking;
         _pushButton.Disabled = transferring;
         _pullButton.Disabled = transferring;
         _launchButton.Disabled = transferring;
