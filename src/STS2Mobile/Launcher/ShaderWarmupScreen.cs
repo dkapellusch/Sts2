@@ -11,11 +11,18 @@ namespace STS2Mobile.Launcher;
 
 // Compiles shaders on first launch by collecting materials from resources and scenes,
 // rendering them in a SubViewport, then writing a version marker to skip on future launches.
+// The marker names the game build, so an update's new shaders are compiled too.
 public class ShaderWarmupScreen : Control
 {
-    private const int WarmupVersion = 5;
+    private const int WarmupRevision = 5;
     private const int BatchSize = 8;
     private const int MaxAttempts = 2;
+
+    private static readonly string WarmupVersion = $"{WarmupRevision}-{GameBuildId}";
+
+    // Changes with every build of the game's code.
+    private static string GameBuildId =>
+        typeof(MegaCrit.Sts2.Core.Nodes.NGame).Module.ModuleVersionId.ToString("N");
 
     private TaskCompletionSource<bool> _tcs;
     private float _scale;
@@ -31,7 +38,7 @@ public class ShaderWarmupScreen : Control
             if (File.Exists(markerPath))
             {
                 var content = File.ReadAllText(markerPath).Trim();
-                if (content == WarmupVersion.ToString())
+                if (content == WarmupVersion)
                 {
                     PatchHelper.Log(
                         $"[ShaderWarmup] NeedsWarmup=false (marker v{content} matches)"
@@ -76,7 +83,7 @@ public class ShaderWarmupScreen : Control
         var parts = File.ReadAllText(AttemptsPath).Trim().Split(':');
         return
             parts.Length == 2
-            && parts[0] == WarmupVersion.ToString()
+            && parts[0] == WarmupVersion
             && int.TryParse(parts[1], out var count)
             ? count
             : 0;
@@ -545,7 +552,7 @@ public class ShaderWarmupScreen : Control
         try
         {
             var markerPath = Path.Combine(OS.GetUserDataDir(), "shader_warmup_version");
-            File.WriteAllText(markerPath, WarmupVersion.ToString());
+            File.WriteAllText(markerPath, WarmupVersion);
             File.Delete(AttemptsPath);
         }
         catch (Exception ex)

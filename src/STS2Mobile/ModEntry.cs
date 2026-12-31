@@ -82,6 +82,8 @@ public static class ModEntry
         ApplyGroup("ModLoaderPatches", () => ModLoaderPatches.Apply(_harmony));
         ApplyGroup("LauncherPatches", () => LauncherPatches.Apply(_harmony));
         ApplyGroup("SaveDiagnosticPatches", () => SaveDiagnosticPatches.Apply(_harmony));
+        ApplyGroup("FrameMonitor", () => FrameMonitor.Apply(_harmony));
+        ApplyGroup("CodeWarmup", () => CodeWarmup.Apply(_harmony));
 
         // sts2.dll missing, or the startup hook failed: the game can't show our launcher.
         if (!LauncherHooked())

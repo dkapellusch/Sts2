@@ -203,7 +203,9 @@ public static class UiScalePatches
             var scene = (PackedScene)
                 AccessTools.Field(instType, "_dropdownItemScene").GetValue(__instance);
 
-            int[] scales = { 100, 110, 120, 130, 140, 150 };
+            int[] scales = RenderScale.Owns(__instance)
+                ? RenderScale.Options
+                : new[] { 100, 110, 120, 130, 140, 150 };
             foreach (int scale in scales)
             {
                 var item = scene.Instantiate(PackedScene.GenEditState.Disabled);
@@ -224,6 +226,9 @@ public static class UiScalePatches
         return false;
     }
 
+    private static int ScaleOf(object dropdown) =>
+        RenderScale.Owns(dropdown) ? RenderScale.Percent : UiScalePercent;
+
     // Shows the current scale percentage in the dropdown label.
     public static bool RefreshScaleLabelPrefix(object __instance)
     {
@@ -232,7 +237,7 @@ public static class UiScalePatches
         {
             var label = (GodotObject)
                 AccessTools.Field(__instance.GetType(), "_currentOptionLabel").GetValue(__instance);
-            label.Call("SetTextAutoSize", $"{UiScalePercent}%");
+            label.Call("SetTextAutoSize", $"{ScaleOf(__instance)}%");
         }
         catch (Exception ex)
         {
@@ -252,18 +257,25 @@ public static class UiScalePatches
                 return true;
 
             int newScale = resolution.X;
-            if (newScale == UiScalePercent)
+            if (newScale == ScaleOf(__instance))
                 return false;
 
             AccessTools.Method(__instance.GetType(), "CloseDropdown").Invoke(__instance, null);
 
-            UiScalePercent = newScale;
-            SaveUiScale();
-            ApplyUiScale();
+            if (RenderScale.Owns(__instance))
+            {
+                RenderScale.Percent = newScale;
+            }
+            else
+            {
+                UiScalePercent = newScale;
+                SaveUiScale();
+                ApplyUiScale();
+            }
 
             var label = (GodotObject)
                 AccessTools.Field(__instance.GetType(), "_currentOptionLabel").GetValue(__instance);
-            label.Call("SetTextAutoSize", $"{UiScalePercent}%");
+            label.Call("SetTextAutoSize", $"{newScale}%");
         }
         catch (Exception ex)
         {
@@ -294,7 +306,8 @@ public static class UiScalePatches
         return false;
     }
 
-    // Renames the "Resolution" label to "UI Scale" in the settings screen.
+    // Renames the "Resolution" label to "UI Scale" in the settings screen and adds
+    // the render scale below it.
     public static void LocalizeLabelsPostfix(object __instance)
     {
         try
@@ -305,6 +318,7 @@ public static class UiScalePatches
             var resNode = content.GetNode("WindowedResolution");
             var label = (GodotObject)resNode.GetNode("Label");
             label.Set("text", "UI Scale");
+            RenderScale.AddRow(graphicsPanel, content, resNode);
         }
         catch (Exception ex)
         {

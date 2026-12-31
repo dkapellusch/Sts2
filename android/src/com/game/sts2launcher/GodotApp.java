@@ -2,13 +2,18 @@ package com.game.sts2launcher;
 
 import org.godotengine.godot.Godot;
 import org.godotengine.godot.GodotActivity;
+import org.godotengine.godot.GodotLib;
 
 import android.app.ActivityManager;
 import android.app.ApplicationExitInfo;
 import android.content.Intent;
+import android.graphics.Matrix;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
+import android.view.InputDevice;
+import android.view.MotionEvent;
+import android.view.SurfaceView;
 
 import androidx.activity.EdgeToEdge;
 import androidx.core.splashscreen.SplashScreen;
@@ -51,6 +56,7 @@ public class GodotApp extends GodotActivity {
 	private WifiManager.MulticastLock multicastLock;
 	private String gameDir;
 	private Process logcat;
+	private int renderScale = 100;
 	private static final int MAX_OLD_LOGS = 4;
 	private static final String TAG = "STS2Mobile";
 	private static final String KEYSTORE_ALIAS = "sts2mobile_credentials";
@@ -406,6 +412,75 @@ public class GodotApp extends GodotActivity {
 	public void onGodotMainLoopStarted() {
 		super.onGodotMainLoopStarted();
 		runOnUiThread(updateWindowAppearance);
+		runOnUiThread(this::startRenderScale);
+	}
+
+	// Renders at a lower resolution than the screen's. The display hardware does
+	// the stretching, so it costs nothing.
+	private void startRenderScale() {
+		renderScale = getSharedPreferences("sts2mobile", MODE_PRIVATE).getInt("render_scale", 100);
+		SurfaceView view = getGodot().getRenderView().getView();
+		// The size changes when a foldable is opened or closed.
+		view.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+			if (r - l != oldR - oldL || b - t != oldB - oldT) {
+				v.post(this::applyRenderScale);
+			}
+		});
+		if (renderScale != 100) {
+			applyRenderScale();
+		}
+	}
+
+	private void applyRenderScale() {
+		SurfaceView view = getGodot().getRenderView().getView();
+		if (renderScale == 100) {
+			view.getHolder().setSizeFromLayout();
+		} else {
+			view.getHolder().setFixedSize(view.getWidth() * renderScale / 100, view.getHeight() * renderScale / 100);
+		}
+	}
+
+	public int getRenderScale() {
+		return renderScale;
+	}
+
+	public void setRenderScale(int percent) {
+		getSharedPreferences("sts2mobile", MODE_PRIVATE).edit().putInt("render_scale", percent).apply();
+		runOnUiThread(() -> {
+			renderScale = percent;
+			applyRenderScale();
+		});
+	}
+
+	// The game expects positions in the pixels it renders, not those of the screen.
+	private MotionEvent toRenderPixels(MotionEvent event) {
+		MotionEvent scaled = MotionEvent.obtain(event);
+		Matrix matrix = new Matrix();
+		matrix.setScale(renderScale / 100f, renderScale / 100f);
+		scaled.transform(matrix);
+		return scaled;
+	}
+
+	@Override
+	public boolean dispatchTouchEvent(MotionEvent event) {
+		if (renderScale == 100) {
+			return super.dispatchTouchEvent(event);
+		}
+		MotionEvent scaled = toRenderPixels(event);
+		boolean handled = super.dispatchTouchEvent(scaled);
+		scaled.recycle();
+		return handled;
+	}
+
+	@Override
+	public boolean dispatchGenericMotionEvent(MotionEvent event) {
+		if (renderScale == 100 || !event.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) {
+			return super.dispatchGenericMotionEvent(event);
+		}
+		MotionEvent scaled = toRenderPixels(event);
+		boolean handled = super.dispatchGenericMotionEvent(scaled);
+		scaled.recycle();
+		return handled;
 	}
 
 	@Override
@@ -436,8 +511,12 @@ public class GodotApp extends GodotActivity {
 		return BuildConfig.VERSION_NAME;
 	}
 
+	// Called from the game thread.
 	public void restartApp() {
 		Log.i(TAG, "Restarting app...");
+		// Our engine writes compiled shaders to disk when it loses focus. The exit
+		// below would come first and lose them, including a whole shader warmup.
+		GodotLib.focusout();
 		if (logcat != null) {
 			logcat.destroy();
 		}
